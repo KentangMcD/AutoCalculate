@@ -85,8 +85,9 @@ class DataLoader {
     }
 
     const sheetName = sheet.getName ? sheet.getName() : 'Input';
-    if (sheetName.toLowerCase() === 'plu master' || /^result\s*-/i.test(sheetName)) {
-      throw new Error(`Tab yang sedang dibuka ('${sheetName}') bukan tab Input. Silakan buka/pilih tab Input yang ingin dihitung terlebih dahulu.`);
+    const lowerName = sheetName.toLowerCase();
+    if (lowerName === 'plu master' || lowerName === 'api config' || lowerName === 'api log' || /^result\s*-/i.test(sheetName)) {
+      throw new Error(`Tab yang sedang dibuka ('${sheetName}') bukan tab Input. Silakan buka/pilih tab Input yang ingin diproses terlebih dahulu.`);
     }
     this.inputSheetName = sheetName;
 
@@ -324,6 +325,194 @@ class DataLoader {
         throw new Error(`Qty Aktual (${item.qtyAktual}) untuk PLU '${item.plu}' tidak boleh melebihi Qty Beli (${item.qtyBeli}).`);
       }
     }
+  }
+
+  /**
+   * Memuat seluruh data yang dibutuhkan untuk proses Create Sales Order / Refund via API
+   * dari tab Input aktif + tab 'API Config'.
+   */
+  loadForApiOrder() {
+    // PLU Master bersifat opsional saat eksekusi API (tetap dimuat jika tersedia untuk nama produk)
+    try {
+      this.loadPluMaster();
+    } catch (e) {
+      // Abaikan jika PLU Master belum ada saat hanya menembak API
+    }
+
+    this.loadInputSheet();
+    this.autoDistributeIfTotalStockEntered();
+
+    const apiInput = this.loadApiInputConfig();
+    const apiConfig = this.loadApiConfigSheet();
+
+    if (this.transactions.length === 0) {
+      throw new Error(`Tidak ditemukan item transaksi pada bagian 'TRANSACTION & REFUND INPUT' di tab '${this.inputSheetName}'.`);
+    }
+    if (!apiInput.phoneNumber) {
+      throw new Error(`Sel 'Phone Number' pada tab '${this.inputSheetName}' masih kosong.`);
+    }
+    if (!apiInput.password) {
+      throw new Error(`Sel 'Password' pada tab '${this.inputSheetName}' masih kosong.`);
+    }
+    if (!apiInput.environment || !/^https?:\/\//i.test(apiInput.environment)) {
+      throw new Error(`Sel 'Environment' pada tab '${this.inputSheetName}' tidak valid ('${apiInput.environment}').`);
+    }
+
+    return {
+      inputSheetName: this.inputSheetName,
+      inputSheet: apiInput.sheet,
+      promoRules: this.promoRules,
+      transactions: this.transactions,
+      apiInput,
+      apiConfig
+    };
+  }
+
+  /**
+   * Membaca sel Phone Number, Password, Service, Environment serta koordinat sel output
+   * (Sales Order No, Transaction Code, Last Status, Last Updated) pada tab Input aktif.
+   */
+  loadApiInputConfig() {
+    const sheet = this.resolveInputSheet();
+    if (!sheet) {
+      throw new Error("Tab Input tidak ditemukan.");
+    }
+
+    const lastRow = sheet.getLastRow();
+    const lastCol = Math.max(sheet.getLastColumn(), 15);
+    const data = sheet.getRange(1, 1, lastRow, lastCol).getValues();
+
+    const result = {
+      sheet,
+      phoneNumber: '',
+      password: '',
+      service: 'Xpress',
+      environment: 'https://api-klik-dev.klikindomaret.net',
+      outputCells: {
+        salesOrderNo: null,
+        orderId: null,
+        transactionCode: null,
+        refundAmount: null,
+        lastStatus: null,
+        lastUpdated: null
+      }
+    };
+
+    for (let r = 0; r < data.length; r++) {
+      for (let c = 0; c < data[r].length - 1; c++) {
+        const label = String(data[r][c] || '').trim().toLowerCase();
+        const rawVal = data[r][c + 1];
+        const val = rawVal !== null && rawVal !== undefined ? String(rawVal).trim() : '';
+
+        if (label === 'phone number') {
+          result.phoneNumber = val;
+        } else if (label === 'password') {
+          result.password = val;
+        } else if (label === 'service') {
+          if (val) result.service = val.toLowerCase() === 'xtra' ? 'Xtra' : 'Xpress';
+        } else if (label === 'environment') {
+          if (val) result.environment = val.replace(/\/+$/, '');
+        } else if (label === 'sales order no') {
+          result.outputCells.salesOrderNo = { row: r + 1, col: c + 2 };
+        } else if (label === 'order id') {
+          result.outputCells.orderId = { row: r + 1, col: c + 2 };
+        } else if (label === 'transaction code' || label === 'transaction code (sctpcid)') {
+          result.outputCells.transactionCode = { row: r + 1, col: c + 2 };
+        } else if (label === 'refund amount') {
+          result.outputCells.refundAmount = { row: r + 1, col: c + 2 };
+        } else if (label === 'last status') {
+          result.outputCells.lastStatus = { row: r + 1, col: c + 2 };
+        } else if (label === 'last updated') {
+          result.outputCells.lastUpdated = { row: r + 1, col: c + 2 };
+        }
+      }
+    }
+
+    return result;
+  }
+
+  /**
+   * Membaca konfigurasi dari tab 'API Config' (General, Xpress, Xtra, Credentials, dan urutan Status Update).
+   */
+  loadApiConfigSheet() {
+    const sheet = this.ss.getSheetByName('API Config');
+    if (!sheet) {
+      if (typeof API_DEFAULT_CREDENTIALS !== 'undefined' && API_DEFAULT_CREDENTIALS) {
+        return {
+          general: {},
+          xpress: {},
+          xtra: {},
+          credentials: {},
+          xpressStatuses: [],
+          xtraStatuses: []
+        };
+      }
+      throw new Error("Tab 'API Config' tidak ditemukan. Jalankan menu '⚙️ Generate / Reset Tab API Config' terlebih dahulu lalu lengkapi kredensial & alamat/store.");
+    }
+
+    const lastRow = sheet.getLastRow();
+    const lastCol = Math.max(sheet.getLastColumn(), 5);
+    const data = sheet.getRange(1, 1, lastRow, lastCol).getValues();
+
+    const config = {
+      general: {},
+      xpress: {},
+      xtra: {},
+      credentials: {},
+      xpressStatuses: [],
+      xtraStatuses: []
+    };
+
+    let mode = 'CONFIG';
+    for (let r = 0; r < data.length; r++) {
+      const col0 = String(data[r][0] || '').trim();
+      const col0Lower = col0.toLowerCase();
+
+      if (col0Lower === 'xpress status sequence') {
+        mode = 'XPRESS_STATUS';
+        continue;
+      }
+      if (col0Lower === 'xtra status sequence') {
+        mode = 'XTRA_STATUS';
+        continue;
+      }
+      if (!col0 || col0Lower === 'section' || col0Lower === 'step' || col0Lower.startsWith('api configuration')) {
+        continue;
+      }
+
+      if (mode === 'CONFIG') {
+        const sec = col0.toUpperCase();
+        const key = String(data[r][1] || '').trim().toUpperCase();
+        const val = data[r][2] !== null && data[r][2] !== undefined ? String(data[r][2]).trim() : '';
+        if (!key) continue;
+
+        if (sec === 'GENERAL') config.general[key] = val;
+        else if (sec === 'XPRESS') config.xpress[key] = val;
+        else if (sec === 'XTRA') config.xtra[key] = val;
+        else if (sec === 'CREDENTIALS') config.credentials[key] = val;
+      } else if (mode === 'XPRESS_STATUS') {
+        const statusCode = String(data[r][1] || '').trim();
+        const deskripsi = String(data[r][2] || '').trim();
+        if (statusCode) {
+          config.xpressStatuses.push({ status: statusCode, deskripsi });
+        }
+      } else if (mode === 'XTRA_STATUS') {
+        const action = String(data[r][1] || '').trim();
+        const statusNumber = String(data[r][2] || '').trim();
+        const statusDesc = String(data[r][3] || '').trim();
+        const statusDescDetail = String(data[r][4] || '').trim();
+        if (action) {
+          config.xtraStatuses.push({
+            action,
+            statusNumber: statusNumber || null,
+            statusDesc,
+            statusDescDetail
+          });
+        }
+      }
+    }
+
+    return config;
   }
 }
 

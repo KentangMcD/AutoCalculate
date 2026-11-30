@@ -23,38 +23,44 @@ class HargaCoretService {
   }
 
   /**
-   * Helper internal untuk membangun formula Harga Coret (SALES / FULFILLMENT).
+   * Helper internal untuk membangun ekspresi formula Harga Coret (tanpa awalan '=').
    */
-  _buildCoretFormula(promoRule, qtyCell, grossCell, minQtyCell, benefitCell, maxQtyCell, priorQtyCells = [], wrapPctWithIfError = false) {
+  _buildRawCoretExpr(promoRule, qtyCell, grossCell, minQtyCell, benefitCell, maxQtyCell, priorQtyCells = []) {
     const effectiveMaxExpr = this._resolveEffectiveMax(promoRule, minQtyCell, maxQtyCell, priorQtyCells);
     if (promoRule.rpBenefit) {
-      return `=CEILING(MIN(ROUNDDOWN(SUM(${qtyCell})/${minQtyCell},0),${effectiveMaxExpr})*${benefitCell},100)`;
+      return `CEILING(MIN(ROUNDDOWN(SUM(${qtyCell})/${minQtyCell},0),${effectiveMaxExpr})*${benefitCell},100)`;
     } else if (promoRule.pctBenefit) {
-      const expr = `MIN(ROUNDDOWN(SUM(${qtyCell})/${minQtyCell},0)*${minQtyCell},${minQtyCell}*${effectiveMaxExpr})*CEILING((SUM(${grossCell})/SUM(${qtyCell}))*${benefitCell},100)`;
-      return wrapPctWithIfError ? `=IFERROR(${expr},0)` : `=${expr}`;
+      return `MIN(ROUNDDOWN(SUM(${qtyCell})/${minQtyCell},0)*${minQtyCell},${minQtyCell}*${effectiveMaxExpr})*CEILING((SUM(${grossCell})/SUM(${qtyCell}))*${benefitCell},100)`;
     }
-    return '=0';
+    return null;
   }
 
   /**
    * Menghasilkan formula diskon Harga Coret pada tabel SALES.
+   * Dilengkapi jagaan agar jika diskon >= Gross Sales, hasilnya di-set = 0.
    * @param {PromoRule} promoRule
    * @param {string} qtyCell - Misal 'E72'
-   * @param {string} grossCell - Misal 'F72'
+   * @param {string} grossCell - Misal 'G72'
    * @param {string} minQtyCell - Misal 'C34'
    * @param {string} benefitCell - Misal 'E34' (Rp) atau 'D35' (%)
    * @param {string} maxQtyCell - Misal 'L34'
    * @param {Array<string>} priorQtyCells - Daftar sel Qty baris prioritas lebih tinggi (Non-Paket / TMH sebelumnya)
    */
   buildSalesFormula(promoRule, qtyCell, grossCell, minQtyCell, benefitCell, maxQtyCell, priorQtyCells = []) {
-    return this._buildCoretFormula(promoRule, qtyCell, grossCell, minQtyCell, benefitCell, maxQtyCell, priorQtyCells, false);
+    const rawExpr = this._buildRawCoretExpr(promoRule, qtyCell, grossCell, minQtyCell, benefitCell, maxQtyCell, priorQtyCells);
+    if (!rawExpr) return '=0';
+    return `=IF(${rawExpr}>=${grossCell},0,${rawExpr})`;
   }
 
   /**
    * Menghasilkan formula diskon Harga Coret pada tabel Fulfillment untuk item Non-Paket yang eligible.
+   * Jika Harga Coret di tabel SALES = 0, maka Fulfillment otomatis 0 agar REFUND tidak minus.
    */
-  buildFulfillmentFormula(promoRule, qtyAktualCell, grossAktualCell, minQtyCell, benefitCell, maxQtyCell, priorQtyCells = []) {
-    return this._buildCoretFormula(promoRule, qtyAktualCell, grossAktualCell, minQtyCell, benefitCell, maxQtyCell, priorQtyCells, true);
+  buildFulfillmentFormula(promoRule, qtyAktualCell, grossAktualCell, minQtyCell, benefitCell, maxQtyCell, priorQtyCells = [], salesCoretCell = null) {
+    const rawExpr = this._buildRawCoretExpr(promoRule, qtyAktualCell, grossAktualCell, minQtyCell, benefitCell, maxQtyCell, priorQtyCells);
+    if (!rawExpr) return '=0';
+    const fulfillExpr = promoRule.pctBenefit ? `IFERROR(${rawExpr},0)` : rawExpr;
+    return salesCoretCell ? `=IF(${salesCoretCell}=0,0,${fulfillExpr})` : `=${fulfillExpr}`;
   }
 
   /**

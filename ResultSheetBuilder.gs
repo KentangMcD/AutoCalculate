@@ -174,7 +174,7 @@ class ResultSheetBuilder {
       salesStartRow, salesEndRow, salesCols.length, salesColMap,
       fulfillStartRow, fulfillEndRow, fulfillCols.length, fulfillColMap,
       refundStartRow, refundEndRow, refundCols.length, refundColMap,
-      detail1HeaderRow, detail2HeaderRow, transactions
+      detail1HeaderRow, detail2HeaderRow, transactions, promoColsDef
     );
 
     return sheet;
@@ -1188,7 +1188,7 @@ class ResultSheetBuilder {
         if (matchedCoret) {
           const benefitRef = matchedCoret.rpBenefit ? `E${matchedCoret.resultRow}` : `D${matchedCoret.resultRow}`;
           rowFormulas.push(this.services.hargaCoret.buildFulfillmentFormula(
-            matchedCoret, `${fQtyAktual}${fr}`, `${fGross}${fr}`, `C${matchedCoret.resultRow}`, benefitRef, `L${matchedCoret.resultRow}`, priorQtyCells
+            matchedCoret, `${fQtyAktual}${fr}`, `${fGross}${fr}`, `C${matchedCoret.resultRow}`, benefitRef, `L${matchedCoret.resultRow}`, priorQtyCells, `${sCoretPluCol}${sr}`
           ));
         } else if (item.isNonPaket() || item.isFairTMH()) {
           rowFormulas.push(this.services.hargaCoret.buildFulfillmentProportionalFormula(`${fQtyAktual}${fr}`, `${sCoretPluCol}${sr}`, `${salesColMap.qty.letter}${sr}`, false));
@@ -1949,13 +1949,69 @@ class ResultSheetBuilder {
     sheet.getRange(startRow + details.length, 1, 1, 2).setFontWeight("bold");
   }
 
+  /**
+   * Mengumpulkan indeks kolom (0-based) Total Benefit pada satu baris tabel Result yang harus
+   * di-highlight (#f79992) karena baris tersebut menjadi item syarat promosi Upsell / Fair.
+   */
+  _collectBenefitHighlightIndices(item, colMap, promoColsDef, isSales) {
+    const indices = [];
+    if (!promoColsDef || !colMap) return indices;
+
+    const matchesRule = (rule) => rule.isAllPlu() || rule.getPluSyaratList().includes(item.plu);
+
+    // 1. Base - Upsell (Campur = Y): baris Non-Paket yang PLU-nya masuk PLU Syarat
+    for (const up of promoColsDef.upsell) {
+      if (up.campur === 'Y' && item.isNonPaket() && matchesRule(up) && colMap.upsell[up.code]) {
+        indices.push(colMap.upsell[up.code].total.idx - 1);
+      }
+    }
+
+    // 2. Fair - Potal: baris Non-Paket & Bundling yang PLU-nya masuk PLU Syarat
+    for (const pot of promoColsDef.fairPotal) {
+      if (item.isEligibleForFairPotal() && matchesRule(pot) && colMap.fairPotal[pot.code]) {
+        indices.push(colMap.fairPotal[pot.code].total.idx - 1);
+      }
+    }
+
+    // 3. Fair Hadiah & Fair Tebus Murah: kolom Fair TMH hanya tersedia di tabel SALES
+    if (isSales && colMap.tmhTotal) {
+      const fairTmhAndHadiahRules = [...(promoColsDef.fairHadiah || []), ...(promoColsDef.fairTmh || [])];
+      if (item.isEligibleForFairPotal() && fairTmhAndHadiahRules.some(matchesRule)) {
+        indices.push(colMap.tmhTotal.idx - 1);
+      }
+    }
+
+    // 4. Fair - DAB: semua baris yang PLU-nya masuk PLU Syarat
+    for (const d of promoColsDef.dab) {
+      if (matchesRule(d) && colMap.dab[d.code]) {
+        indices.push(colMap.dab[d.code].total.idx - 1);
+      }
+    }
+
+    // 5. Fair - Poin: semua baris yang PLU-nya masuk PLU Syarat
+    for (const pt of promoColsDef.points) {
+      if (pt.type.toLowerCase().includes('fair') && matchesRule(pt) && colMap.points[pt.code]) {
+        indices.push(colMap.points[pt.code].idx - 1);
+      }
+    }
+
+    // 6. Fair - Stamp: semua baris yang PLU-nya masuk PLU Syarat
+    for (const st of promoColsDef.stamps) {
+      if (st.type.toLowerCase().includes('fair') && matchesRule(st) && colMap.stamps[st.code]) {
+        indices.push(colMap.stamps[st.code].idx - 1);
+      }
+    }
+
+    return indices;
+  }
+
   applyFormatting(
     sheet, promoStartRow, currentPromoRow,
     editOrderHeaderRow, editOrderEndRow,
     salesStart, salesEnd, salesNumCols, salesColMap,
     fulfillStart, fulfillEnd, fulfillNumCols, fulfillColMap,
     refundStart, refundEnd, refundNumCols, refundColMap,
-    detail1Start, detail2Start, transactions
+    detail1Start, detail2Start, transactions, promoColsDef
   ) {
     const moneyFormat = 'Rp#,##0';
     const numberFormat = '#,##0';
@@ -2007,11 +2063,24 @@ class ResultSheetBuilder {
     sheet.getRange(`A${refundStart - 1}:${refundLastColLetter}${refundEnd + 1}`).setBorder(true, true, true, true, true, true, "#000000", borderStyle);
     sheet.getRange(`A${detail2Start + 1}:B${detail2Start + 19}`).setBorder(true, true, true, true, true, true, "#000000", borderStyle);
 
-    // Pewarnaan fill color cell per kategori paket pada SALES, FULFILLMENT SALES, dan REFUND
+    // Pewarnaan fill color cell per kategori paket + highlight #f79992 item syarat Upsell/Fair pada kolom Total Benefit
     if (transactions && transactions.length > 0) {
+      const highlightColor = "#f79992";
+      const rowBaseColors = [];
       const salesBgs = [];
       const fulfillBgs = [];
       const refundBgs = [];
+
+      const buildRowBgs = (item, numCols, baseBg, colMap, isSales) => {
+        const row = Array(numCols).fill(baseBg);
+        const hiIndices = this._collectBenefitHighlightIndices(item, colMap, promoColsDef, isSales);
+        for (const idx of hiIndices) {
+          if (idx >= 0 && idx < numCols) {
+            row[idx] = highlightColor;
+          }
+        }
+        return row;
+      };
 
       for (let i = 0; i < transactions.length; i++) {
         const item = transactions[i];
@@ -2023,29 +2092,33 @@ class ResultSheetBuilder {
         } else if (item.isNonPaket()) {
           bgColor = "#fff2cc";
         }
-        salesBgs.push(Array(salesNumCols).fill(bgColor));
-        fulfillBgs.push(Array(fulfillNumCols).fill(bgColor));
-        refundBgs.push(Array(refundNumCols).fill(bgColor));
+        rowBaseColors.push(bgColor);
+        salesBgs.push(buildRowBgs(item, salesNumCols, bgColor, salesColMap, true));
+        fulfillBgs.push(buildRowBgs(item, fulfillNumCols, bgColor, fulfillColMap, false));
+        refundBgs.push(buildRowBgs(item, refundNumCols, bgColor, refundColMap, false));
       }
 
-      const salesRange = sheet.getRange(salesStart, 1, transactions.length, salesNumCols);
-      const fulfillRange = sheet.getRange(fulfillStart, 1, transactions.length, fulfillNumCols);
-      const refundRange = sheet.getRange(refundStart, 1, transactions.length, refundNumCols);
-
-      if (salesRange.setBackgrounds) {
-        salesRange.setBackgrounds(salesBgs);
-        fulfillRange.setBackgrounds(fulfillBgs);
-        refundRange.setBackgrounds(refundBgs);
-      } else {
+      const applyTableBgs = (startRow, numCols, bgs) => {
+        const range = sheet.getRange(startRow, 1, transactions.length, numCols);
+        if (range.setBackgrounds) {
+          range.setBackgrounds(bgs);
+          return;
+        }
         for (let i = 0; i < transactions.length; i++) {
-          const bgColor = salesBgs[i][0];
-          if (bgColor) {
-            sheet.getRange(salesStart + i, 1, 1, salesNumCols).setBackground(bgColor);
-            sheet.getRange(fulfillStart + i, 1, 1, fulfillNumCols).setBackground(bgColor);
-            sheet.getRange(refundStart + i, 1, 1, refundNumCols).setBackground(bgColor);
+          if (rowBaseColors[i]) {
+            sheet.getRange(startRow + i, 1, 1, numCols).setBackground(rowBaseColors[i]);
+          }
+          for (let c = 0; c < numCols; c++) {
+            if (bgs[i][c] === highlightColor) {
+              sheet.getRange(startRow + i, c + 1, 1, 1).setBackground(highlightColor);
+            }
           }
         }
-      }
+      };
+
+      applyTableBgs(salesStart, salesNumCols, salesBgs);
+      applyTableBgs(fulfillStart, fulfillNumCols, fulfillBgs);
+      applyTableBgs(refundStart, refundNumCols, refundBgs);
     }
 
     // Atur lebar kolom agar teks panjang (khususnya Kolom I Nama Produk) tidak terpotong

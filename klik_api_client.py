@@ -1,0 +1,1499 @@
+"""
+klik_api_client.py
+Client Python lokal untuk mengeksekusi end-to-end API KlikIndomaret v2 (Xpress & Xtra):
+  Login -> Address -> Delete Cart -> Search Store & Dummy Stock -> Add to Cart (+ Promo)
+  -> Get Cart Detail -> Store Slot / Shipping List -> Checkout -> Payment Center Lunas
+  -> Get Order List -> Inquiry Refund & Edit Order / Available Qty -> Update Status -> Complete Order
+"""
+
+import base64
+import datetime
+import hashlib
+import hmac
+import json
+import os
+import re
+import time
+import urllib.parse
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import requests
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding
+
+try:
+    from local_secrets import DEFAULT_CREDENTIALS as LOCAL_DEFAULT_CREDENTIALS
+except ImportError:
+    LOCAL_DEFAULT_CREDENTIALS = {}
+
+# Aktifkan dukungan warna ANSI di terminal Windows (PowerShell / CMD)
+if os.name == "nt":
+    os.system("")
+
+
+class Colors:
+    RESET = "\033[0m"
+    BOLD = "\033[1m"
+    DIM = "\033[2m"
+    GREEN = "\033[92m"
+    RED = "\033[91m"
+    YELLOW = "\033[93m"
+    CYAN = "\033[96m"
+    BLUE = "\033[94m"
+    MAGENTA = "\033[95m"
+
+
+DEFAULT_APPS_HEADER = (
+    '{"app_version":"2609100","device_class":"Phone","device_family":"samsung SMA546E",'
+    '"device_id":"b77d41ac251ab131","os_name":"Android VANILLA_ICE_CREAM","os_version":"Android 15"}'
+)
+
+
+class KlikApiError(Exception):
+    def __init__(self, step_name: str, message: str):
+        self.step_name = step_name
+        super().__init__(f"[Step: {step_name}] {message}")
+
+
+def sort_object_keys(value: Any) -> Any:
+    """Mengurutkan seluruh key dictionary secara alfabetis rekursif sesuai pre-request Postman."""
+    if isinstance(value, list):
+        return [sort_object_keys(item) for item in value]
+    if isinstance(value, dict):
+        return {k: sort_object_keys(value[k]) for k in sorted(value.keys())}
+    return value
+
+
+def extract_url_path(url: str) -> str:
+    """Mengambil path URL tanpa query string (identik dengan pm.request.url.getPath())."""
+    parsed = urllib.parse.urlsplit(url)
+    path = parsed.path or "/"
+    return path if path.startswith("/") else "/" + path
+
+
+def sign_rsa_sha256(private_key_pem: str, text_to_sign: str) -> str:
+    """Generate header `signature` menggunakan RSA-SHA256 (PKCS#1 v1.5) Base64."""
+    normalized_pem = (private_key_pem or "").replace("\\n", "\n").replace("\r\n", "\n").strip()
+    private_key = serialization.load_pem_private_key(normalized_pem.encode("utf-8"), password=None)
+    sig_bytes = private_key.sign(
+        text_to_sign.encode("utf-8"),
+        padding.PKCS1v15(),
+        hashes.SHA256(),
+    )
+    return base64.b64encode(sig_bytes).decode("ascii")
+
+
+def sign_hmac_sha256(secret_key: str, text_to_sign: str) -> str:
+    """Generate header `x-signature` menggunakan HMAC-SHA256 Base64."""
+    digest = hmac.new(
+        secret_key.encode("utf-8"),
+        text_to_sign.encode("utf-8"),
+        hashlib.sha256,
+    ).digest()
+    return base64.b64encode(digest).decode("ascii")
+
+
+def sanitize_for_log(raw_text: Optional[str]) -> str:
+    if not raw_text:
+        return ""
+    pattern = re.compile(
+        r'("(?:password|apiPassword|walletPassword|apiKey|apiUser|clientId|client_id|'
+        r'accessToken|refreshToken|rsa_private_key\w*|get_secret_key\w*|secret_key\w*|'
+        r'static_key\w*|hmac_\w*)"\s*:\s*)"[^"]*"',
+        re.IGNORECASE,
+    )
+    return pattern.sub(r'\1"***"', str(raw_text))
+
+
+def truncate_str(text: Optional[str], max_len: int = 40000) -> str:
+    s = str(text or "")
+    return s[:max_len] + "...(truncated)" if len(s) > max_len else s
+
+
+class KlikApiClient:
+    def __init__(
+        self,
+        step_by_step: bool = False,
+        timeout_sec: int = 45,
+        timestamp_fn: Optional[Callable[[], str]] = None,
+        session: Optional[requests.Session] = None,
+    ):
+        self.step_by_step = step_by_step
+        self.timeout_sec = timeout_sec
+        self.timestamp_fn = timestamp_fn or (lambda: str(int(time.time() * 1000)))
+        self.mobile_session = session or requests.Session()
+        self.pc_session = session or requests.Session()
+        self.log_rows: List[List[Any]] = []
+        self.hit_counter = 0
+        self.current_step = "Inisialisasi"
+
+    # =========================================================================
+    # ENTRY POINT UTAMA
+    # =========================================================================
+
+    def execute(self, payload_from_sheet: Dict[str, Any], with_refund: bool = True) -> Dict[str, Any]:
+        input_sheet_name = payload_from_sheet.get("inputSheetName", "Input")
+        api_input = payload_from_sheet.get("apiInput", {})
+        transactions = payload_from_sheet.get("transactions", [])
+        promo_rules = payload_from_sheet.get("promoRules", [])
+        api_config = payload_from_sheet.get("apiConfig", {})
+
+        base_url = str(api_input.get("environment", "")).rstrip("/")
+        service = api_input.get("service", "Xpress")
+        is_xpress = service.lower() != "xtra"
+        svc_cfg = api_config.get("xpress" if is_xpress else "xtra", {}) or {}
+        general_cfg = api_config.get("general", {}) or {}
+        sheet_creds = api_config.get("sheetCredentials", {}) or {}
+
+        creds = dict(LOCAL_DEFAULT_CREDENTIALS)
+        for k, v in sheet_creds.items():
+            if v is not None and str(v).strip() != "":
+                creds[k] = str(v).strip()
+
+        signing = self._resolve_signing_credentials(base_url, creds)
+        self._validate_credentials(signing, is_xpress, with_refund, creds)
+
+        delay_ms = int(general_cfg.get("DELAY_MS_BETWEEN_STEPS") or 1000)
+
+        ctx: Dict[str, Any] = {
+            "inputSheetName": input_sheet_name,
+            "baseUrl": base_url,
+            "service": "Xpress" if is_xpress else "Xtra",
+            "isXpress": is_xpress,
+            "cartPrefix": "/cart-xpress" if is_xpress else "/cart",
+            "orderPrefix": "/order-xpress" if is_xpress else "/order",
+            "svcCfg": svc_cfg,
+            "generalCfg": general_cfg,
+            "creds": creds,
+            "signing": signing,
+            "delaySec": max(delay_ms, 0) / 1000.0,
+            "address": {
+                "customerAddressId": self._to_num_or_none(svc_cfg.get("CUSTOMER_ADDRESS_ID")),
+                "districtId": self._to_num_or_none(svc_cfg.get("DISTRICT_ID")),
+                "latitude": self._to_num_or_none(svc_cfg.get("LATITUDE")),
+                "longitude": self._to_num_or_none(svc_cfg.get("LONGITUDE")),
+            },
+            "storeCode": svc_cfg.get("STORE_CODE") or ("TJKT" if is_xpress else "TBLJ"),
+            "store0": "",
+            "cartId": None,
+            "physicalStoreCode": svc_cfg.get("KODE_TOKO") or "",
+            "slotDate": "",
+            "slotOption": "",
+            "totalHarga": 0,
+            "salesOrderNo": "",
+            "orderId": "",
+            "transactionCode": "",
+            "refundAmount": "",
+            "phoneNumber": str(api_input.get("phoneNumber") or ""),
+            "deviceId": general_cfg.get("DEVICE_ID") or "WA175576336667864389",
+            "fcmId": general_cfg.get("FCM_ID") or "a731e1c748dd74d0bb5ef95d9bffb56205c4694e",
+            "accessToken": "",
+            "refreshToken": "",
+            "loggedOut": False,
+            "warnings": [],
+        }
+
+        print(f"\n{Colors.BOLD}{Colors.CYAN}{'=' * 76}{Colors.RESET}")
+        print(
+            f"{Colors.BOLD}🚀 MULAI EKSEKUSI LOKAL: {ctx['service']} | "
+            f"{'CREATE SO & REFUND' if with_refund else 'CREATE SO ONLY'}{Colors.RESET}"
+        )
+        print(f"   Tab Input   : {Colors.BOLD}{input_sheet_name}{Colors.RESET}")
+        print(f"   Environment : {Colors.CYAN}{base_url}{Colors.RESET} (Key Profile: {signing['envSuffix']})")
+        print(f"   Phone       : {api_input.get('phoneNumber')}")
+        print(f"{Colors.BOLD}{Colors.CYAN}{'=' * 76}{Colors.RESET}")
+
+        try:
+            # 1. Login Mobile
+            login_data = self._login(ctx, api_input.get("phoneNumber", ""), api_input.get("password", ""))
+            token = login_data.get("accessToken")
+            if not token:
+                raise KlikApiError("1. Login Mobile", "Login berhasil namun accessToken kosong.")
+            ctx["accessToken"] = token
+            ctx["refreshToken"] = login_data.get("refreshToken") or ""
+
+            # 2. Get Primary Address
+            self._fetch_primary_address(ctx, token)
+
+            # 3. Delete Cart
+            self._delete_cart(ctx, token)
+
+            # 4 & 5. Search Store + Optional Dummy Stock (Xpress)
+            if is_xpress:
+                self._search_store_xpress(ctx, token)
+                auto_dummy = str(general_cfg.get("AUTO_INJECT_DUMMY_STOCK") or "Y").upper() != "N"
+                if auto_dummy:
+                    self._inject_dummy_stock_xpress(ctx, token, transactions)
+
+            # 6. Add to Cart (Base/Bundling) + Promo Items
+            atc_data = self._add_base_items_to_cart(ctx, token, transactions)
+            if atc_data.get("cartId"):
+                ctx["cartId"] = atc_data["cartId"]
+            sel_store = atc_data.get("selectedStore") or {}
+            if sel_store.get("physicalStoreCode"):
+                ctx["physicalStoreCode"] = sel_store["physicalStoreCode"]
+
+            cart_detail = self._get_cart_detail(ctx, token, "7A. Get Cart Detail (Pre-Promo)")
+            self._apply_promo_items_to_cart(ctx, token, transactions, promo_rules, cart_detail)
+
+            # 7. Get Cart Detail Final
+            cart_detail = self._get_cart_detail(ctx, token, "7. Get Cart Detail")
+            mapped_products = self._map_cart_products_for_checkout(cart_detail, ctx["storeCode"])
+            cart_total = int(float(cart_detail.get("totalAmount") or 0))
+            shipping_fee_raw = cart_detail.get("shippingFee")
+            if shipping_fee_raw is not None and float(shipping_fee_raw) > 0:
+                price_delivery = int(float(shipping_fee_raw))
+            else:
+                price_delivery = 5000 if cart_total < 59999 else 0
+            ctx["totalHarga"] = cart_total + price_delivery
+
+            # 8. Store Slot (Xpress) / Shipping List (Xtra)
+            shipping_id = self._to_num_or_none(svc_cfg.get("SHIPPING_ID"))
+            if is_xpress:
+                self._fetch_store_slot_xpress(ctx, token)
+                if not shipping_id:
+                    shipping_id = 1
+            elif not shipping_id:
+                shipping_id = self._fetch_shipping_id_xtra(ctx, token, mapped_products)
+
+            # 9, 10, 11. Checkout -> Get Payment Center Page -> Submit Payment (Lunas)
+            checkout_res = self._checkout_cart(ctx, token, mapped_products, shipping_id)
+            ctx["transactionCode"] = checkout_res["sctpcid"]
+            self._submit_payment_center(ctx, checkout_res)
+
+            # 12. Get Order List
+            if ctx["delaySec"] > 0:
+                time.sleep(ctx["delaySec"])
+            order_info = self._fetch_latest_order(ctx, token)
+            ctx["salesOrderNo"] = order_info["salesOrderNo"]
+            ctx["orderId"] = order_info["orderId"]
+
+            if not with_refund:
+                if ctx["delaySec"] > 0:
+                    time.sleep(ctx["delaySec"])
+                self._logout(ctx, "13. Logout Mobile", strict=True)
+                return {
+                    "ok": True,
+                    "salesOrderNo": ctx["salesOrderNo"],
+                    "orderId": ctx["orderId"],
+                    "transactionCode": ctx["transactionCode"],
+                    "refundAmount": ctx["refundAmount"],
+                    "lastStatus": "PAID (LUNAS)",
+                    "warnings": ctx["warnings"],
+                    "logs": self.log_rows,
+                }
+
+            # 13 & 14. Inquiry Refund Amount -> Edit Order (Xpress) / Available Qty (Xtra)
+            if ctx["delaySec"] > 0:
+                time.sleep(ctx["delaySec"])
+            refund_info = self._refund_order(ctx, transactions)
+            if refund_info.get("refundAmount") != "" and refund_info.get("refundAmount") is not None:
+                ctx["refundAmount"] = refund_info["refundAmount"]
+
+            if refund_info.get("isFullRefund"):
+                ctx["warnings"].append(
+                    "Semua Qty Aktual = 0 (Full Refund), step update status pengiriman sampai tiba dilewati."
+                )
+                if ctx["delaySec"] > 0:
+                    time.sleep(ctx["delaySec"])
+                self._logout(ctx, "15. Logout Mobile", strict=True)
+                return {
+                    "ok": True,
+                    "salesOrderNo": ctx["salesOrderNo"],
+                    "orderId": ctx["orderId"],
+                    "transactionCode": ctx["transactionCode"],
+                    "refundAmount": ctx["refundAmount"],
+                    "lastStatus": "FULL REFUNDED",
+                    "warnings": ctx["warnings"],
+                    "logs": self.log_rows,
+                }
+
+            # 15. Update Order Status sampai Tiba
+            if ctx["delaySec"] > 0:
+                time.sleep(ctx["delaySec"])
+            final_status = self._update_status_until_delivered(ctx, api_config)
+
+            # 16. Complete Order
+            auto_complete = str(general_cfg.get("AUTO_COMPLETE_ORDER") or "Y").upper() != "N"
+            if auto_complete and ctx["orderId"]:
+                if ctx["delaySec"] > 0:
+                    time.sleep(ctx["delaySec"])
+                self._complete_order(ctx, token)
+                final_status = f"{final_status} -> COMPLETED"
+
+            # 17. Logout Mobile (akhir flow)
+            if ctx["delaySec"] > 0:
+                time.sleep(ctx["delaySec"])
+            self._logout(ctx, "17. Logout Mobile", strict=True)
+
+            return {
+                "ok": True,
+                "salesOrderNo": ctx["salesOrderNo"],
+                "orderId": ctx["orderId"],
+                "transactionCode": ctx["transactionCode"],
+                "refundAmount": ctx["refundAmount"],
+                "lastStatus": final_status,
+                "warnings": ctx["warnings"],
+                "logs": self.log_rows,
+            }
+
+        except Exception as exc:
+            failed_step = self.current_step
+            err_msg = str(exc)
+            if failed_step and failed_step not in err_msg:
+                err_msg = f"[Step: {failed_step}] {err_msg}"
+            # Best-effort Logout jika sesi Login sudah terbuka sebelum error terjadi
+            if ctx.get("accessToken") and not ctx.get("loggedOut"):
+                try:
+                    self._logout(ctx, "Cleanup: Logout Mobile", strict=False)
+                except Exception:
+                    pass
+            return {
+                "ok": False,
+                "error": err_msg,
+                "salesOrderNo": ctx["salesOrderNo"],
+                "orderId": ctx["orderId"],
+                "transactionCode": ctx["transactionCode"],
+                "refundAmount": ctx["refundAmount"],
+                "lastStatus": f"ERROR: {err_msg}",
+                "warnings": ctx["warnings"],
+                "logs": self.log_rows,
+            }
+
+    # =========================================================================
+    # CREDENTIALS & STEP IMPLEMENTATIONS
+    # =========================================================================
+
+    def _resolve_signing_credentials(self, base_url: str, creds: Dict[str, str]) -> Dict[str, Any]:
+        is_uat = bool(re.search(r"\buat\b|api-klik-uat", base_url, re.IGNORECASE))
+        sfx = "UAT" if is_uat else "STAGING"
+        rsa_key = creds.get(f"RSA_PRIVATE_KEY_{sfx}") or creds.get("RSA_PRIVATE_KEY") or ""
+        get_key = creds.get(f"GET_SECRET_KEY_{sfx}") or creds.get("GET_SECRET_KEY") or ""
+        hmac_sec = creds.get(f"SECRET_KEY_{sfx}") or creds.get("HMAC_SECRET_KEY") or ""
+        hmac_sta = creds.get(f"STATIC_KEY_{sfx}") or creds.get("HMAC_STATIC_KEY") or ""
+        return {
+            "isUat": is_uat,
+            "envSuffix": sfx,
+            "rsaPrivateKey": rsa_key,
+            "getSecretKey": get_key,
+            "hmacSecretKey": hmac_sec,
+            "hmacStaticKey": hmac_sta,
+        }
+
+    def _validate_credentials(
+        self, signing: Dict[str, Any], is_xpress: bool, with_refund: bool, creds: Dict[str, str]
+    ) -> None:
+        sfx = signing["envSuffix"]
+        if not signing["rsaPrivateKey"]:
+            raise KlikApiError("Validasi Kredensial", f"RSA_PRIVATE_KEY_{sfx} belum terisi.")
+        if not signing["getSecretKey"]:
+            raise KlikApiError("Validasi Kredensial", f"GET_SECRET_KEY_{sfx} belum terisi.")
+        if not signing["hmacSecretKey"]:
+            raise KlikApiError("Validasi Kredensial", f"SECRET_KEY_{sfx} belum terisi.")
+        if not signing["hmacStaticKey"]:
+            raise KlikApiError("Validasi Kredensial", f"STATIC_KEY_{sfx} belum terisi.")
+        if with_refund:
+            if is_xpress:
+                if not creds.get("SD7_EDIT_API_KEY") or not creds.get("SD7_EDIT_API_PASSWORD"):
+                    raise KlikApiError("Validasi Kredensial", "SD7_EDIT_API_KEY / SD7_EDIT_API_PASSWORD kosong.")
+                if not creds.get("SD7_STATUS_CLIENT_ID") or not creds.get("SD7_STATUS_PASSWORD"):
+                    raise KlikApiError("Validasi Kredensial", "SD7_STATUS_CLIENT_ID / SD7_STATUS_PASSWORD kosong.")
+            else:
+                if not creds.get("WH_CLIENT_ID") or not creds.get("WH_PASSWORD"):
+                    raise KlikApiError("Validasi Kredensial", "WH_CLIENT_ID / WH_PASSWORD kosong.")
+
+    def _login(self, ctx: Dict[str, Any], phone: str, password: str) -> Dict[str, Any]:
+        body = {
+            "phoneNumber": str(phone),
+            "password": str(password),
+            "deviceId": ctx["deviceId"],
+            "fcmId": ctx["fcmId"],
+        }
+        resp = self._post_mobile(
+            ctx, "1. Login Mobile", f"{ctx['baseUrl']}/customer/api/mobile/authentication/login", body, None
+        )
+        self._assert_mobile_ok("1. Login Mobile", resp)
+        return (resp["json"] or {}).get("data") or {}
+
+    def _logout(self, ctx: Dict[str, Any], step_label: str = "17. Logout Mobile", strict: bool = True) -> None:
+        if ctx.get("loggedOut"):
+            return
+        refresh_token = str(ctx.get("refreshToken") or "").strip()
+        if not refresh_token:
+            ctx["warnings"].append(f"{step_label} dilewati karena refreshToken kosong dari response Login.")
+            ctx["loggedOut"] = True
+            return
+
+        body = {
+            "phoneNumber": str(ctx["phoneNumber"]),
+            "deviceId": str(ctx["deviceId"]),
+            "fcmId": str(ctx["fcmId"]),
+            "refreshToken": refresh_token,
+        }
+        resp = self._post_mobile(
+            ctx,
+            step_label,
+            f"{ctx['baseUrl']}/customer/api/mobile/authentication/logout",
+            body,
+            ctx.get("accessToken") or None,
+        )
+        ctx["loggedOut"] = True
+        if strict:
+            self._assert_mobile_ok(step_label, resp)
+
+    def _fetch_primary_address(self, ctx: Dict[str, Any], token: str) -> None:
+        svc_path = "XPRESS" if ctx["isXpress"] else "XTRA"
+        url = f"{ctx['baseUrl']}/customer/api/mobile/v2/address/{svc_path}"
+        resp = self._get_mobile(ctx, "2. Get Address Info", url, token)
+        j = resp["json"] or {}
+        if resp["code"] >= 400 or str(j.get("status")) != "00":
+            addr = ctx["address"]
+            if addr["districtId"] and addr["latitude"] and addr["longitude"] and addr["customerAddressId"]:
+                ctx["warnings"].append(f"Get Address Info gagal ({resp['code']}), memakai fallback API Config.")
+                return
+            self._assert_mobile_ok("2. Get Address Info", resp)
+
+        content = ((j.get("data") or {}).get("content")) or []
+        primary = next((it for it in content if it.get("primary") is True), content[0] if content else None)
+        if primary:
+            ctx["address"]["customerAddressId"] = primary.get("id")
+            ctx["address"]["districtId"] = primary.get("masterAddressDistrictId")
+            ctx["address"]["latitude"] = primary.get("lat")
+            ctx["address"]["longitude"] = primary.get("lon")
+        elif not ctx["address"]["customerAddressId"]:
+            raise KlikApiError(
+                "2. Get Address Info", f"Akun tidak memiliki alamat tersimpan untuk {svc_path}."
+            )
+
+    def _delete_cart(self, ctx: Dict[str, Any], token: str) -> None:
+        url = f"{ctx['baseUrl']}{ctx['cartPrefix']}/api/mobile/cart/delete-cart"
+        if ctx["isXpress"]:
+            body = {
+                "mode": ctx["svcCfg"].get("MODE") or "DELIVERY",
+                "products": [],
+                "storeCode": ctx["storeCode"],
+            }
+        else:
+            body = {
+                "latitude": str(ctx["address"]["latitude"] or ""),
+                "longitude": str(ctx["address"]["longitude"] or ""),
+                "storeCode": ctx["storeCode"],
+            }
+        resp = self._post_mobile(ctx, "3. Delete Cart", url, body, token)
+        j = resp["json"] or {}
+        if resp["code"] >= 400 or (j.get("status") is not None and str(j.get("status")) != "00"):
+            ctx["warnings"].append(f"Delete Cart mengembalikan non-00 ({resp['text'][:120]}), lanjut ATC.")
+
+    def _search_store_xpress(self, ctx: Dict[str, Any], token: str) -> None:
+        q = urllib.parse.urlencode(
+            {
+                "districtId": ctx["address"]["districtId"] or "",
+                "latitude": ctx["address"]["latitude"] or "",
+                "longitude": ctx["address"]["longitude"] or "",
+            }
+        )
+        url = f"{ctx['baseUrl']}/catalog-xpress/api/mobile/stores/search?{q}"
+        resp = self._get_mobile(ctx, "4. Search Store Xpress", url, token)
+        self._assert_mobile_ok("4. Search Store Xpress", resp)
+        stores = ((resp["json"] or {}).get("data") or {}).get("storeList") or []
+        if stores:
+            ctx["store0"] = stores[0]
+            if not ctx["physicalStoreCode"]:
+                ctx["physicalStoreCode"] = stores[0]
+
+    def _inject_dummy_stock_xpress(
+        self, ctx: Dict[str, Any], token: str, transactions: List[Dict[str, Any]]
+    ) -> None:
+        self._get_cart_detail(ctx, token, "5A. Get Cart Detail (Pre-Stock)")
+        target_store = ctx["store0"] or ctx["physicalStoreCode"]
+        if not target_store:
+            ctx["warnings"].append("Inject Dummy Stock dilewati karena store_0 kosong.")
+            return
+
+        seen = []
+        for it in transactions:
+            plu = str(it.get("plu") or "").strip()
+            if plu and plu not in seen:
+                seen.append(plu)
+
+        dummy_qty = str(ctx["generalCfg"].get("DUMMY_STOCK_QTY") or "100")
+        for plu in seen:
+            body = {
+                "plu": plu,
+                "stock": dummy_qty,
+                "storeCode": str(target_store),
+                "active": "true",
+            }
+            resp = self._post_json(
+                ctx,
+                f"5B. Inject Dummy Stock ({plu})",
+                f"{ctx['baseUrl']}/store-integration/api/internal/store/dummy-stock",
+                body,
+            )
+            if resp["code"] >= 400:
+                ctx["warnings"].append(f"Dummy stock PLU {plu} gagal (HTTP {resp['code']}).")
+
+    def _build_location_fields(self, ctx: Dict[str, Any]) -> Dict[str, Any]:
+        fields: Dict[str, Any] = {
+            "districtId": str(ctx["address"]["districtId"] or ""),
+            "latitude": str(ctx["address"]["latitude"] or ""),
+            "longitude": str(ctx["address"]["longitude"] or ""),
+            "storeCode": ctx["storeCode"],
+        }
+        if ctx["isXpress"]:
+            fields["mode"] = ctx["svcCfg"].get("MODE") or "DELIVERY"
+        return fields
+
+    @staticmethod
+    def _pkt_is_non_paket(pkt: str) -> bool:
+        p = (pkt or "").strip().lower()
+        return p in ("", "-", "non-paket", "non paket")
+
+    @staticmethod
+    def _pkt_is_bundling(pkt: str) -> bool:
+        return "bundling" in (pkt or "").lower()
+
+    @staticmethod
+    def _pkt_is_phg(pkt: str) -> bool:
+        return "phg" in (pkt or "").lower()
+
+    @staticmethod
+    def _pkt_is_fair_hadiah(pkt: str) -> bool:
+        return "fair hadiah" in (pkt or "").lower()
+
+    @staticmethod
+    def _pkt_is_fair_tmh(pkt: str) -> bool:
+        p = (pkt or "").lower()
+        return "fair tebus murah" in p or "fair tmh" in p
+
+    def _add_base_items_to_cart(
+        self, ctx: Dict[str, Any], token: str, transactions: List[Dict[str, Any]]
+    ) -> Dict[str, Any]:
+        qty_by_plu: Dict[str, int] = {}
+        for it in transactions:
+            pkt = str(it.get("packet") or "")
+            qty_beli = int(float(it.get("qtyBeli") or 0))
+            if (self._pkt_is_non_paket(pkt) or self._pkt_is_bundling(pkt)) and qty_beli > 0:
+                plu = str(it.get("plu") or "").strip()
+                qty_by_plu[plu] = qty_by_plu.get(plu, 0) + qty_beli
+
+        if not qty_by_plu:
+            raise KlikApiError(
+                "6. Add to Cart",
+                "Tidak ada item Non-Paket/Bundling dengan Qty Beli > 0 pada tab Input.",
+            )
+
+        products = [{"plu": plu, "qty": str(qty)} for plu, qty in qty_by_plu.items()]
+        body = dict(self._build_location_fields(ctx))
+        body["products"] = products
+        if not ctx["isXpress"] and ctx["address"]["customerAddressId"]:
+            body["customerAddressId"] = ctx["address"]["customerAddressId"]
+
+        url = f"{ctx['baseUrl']}{ctx['cartPrefix']}/api/mobile/cart/add-to-cart"
+        resp = self._post_mobile(ctx, "6. Add to Cart (Base/Bundling)", url, body, token)
+        self._assert_mobile_ok("6. Add to Cart (Base/Bundling)", resp)
+        return ((resp["json"] or {}).get("data")) or {}
+
+    def _get_cart_detail(self, ctx: Dict[str, Any], token: str, label: str = "7. Get Cart Detail") -> Dict[str, Any]:
+        body = self._build_location_fields(ctx)
+        url = f"{ctx['baseUrl']}{ctx['cartPrefix']}/api/mobile/cart/get-cart-detail"
+        resp = self._post_mobile(ctx, label, url, body, token)
+        self._assert_mobile_ok(label, resp)
+        return ((resp["json"] or {}).get("data")) or {}
+
+    def _apply_promo_items_to_cart(
+        self,
+        ctx: Dict[str, Any],
+        token: str,
+        transactions: List[Dict[str, Any]],
+        promo_rules: List[Dict[str, Any]],
+        cart_detail: Dict[str, Any],
+    ) -> None:
+        phg_items = [
+            it for it in transactions
+            if self._pkt_is_phg(str(it.get("packet") or "")) and float(it.get("qtyBeli") or 0) > 0
+        ]
+        tmh_items = [
+            it for it in transactions
+            if (self._pkt_is_fair_hadiah(str(it.get("packet") or "")) or self._pkt_is_fair_tmh(str(it.get("packet") or "")))
+            and float(it.get("qtyBeli") or 0) > 0
+        ]
+        dab_rules = [
+            r for r in (promo_rules or [])
+            if "dab" in str(r.get("type") or "").lower() or "alat bayar" in str(r.get("type") or "").lower()
+        ]
+
+        if phg_items:
+            self._apply_phg_or_tmh(ctx, token, phg_items, cart_detail, is_phg=True)
+        if tmh_items:
+            self._apply_phg_or_tmh(ctx, token, tmh_items, cart_detail, is_phg=False)
+        if ctx["isXpress"] and dab_rules:
+            self._apply_dab_promo(ctx, token, dab_rules[0])
+
+    def _build_promo_loc_body(self, ctx: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "storeCode": ctx["storeCode"],
+            "mode": ctx["svcCfg"].get("MODE") or "DELIVERY",
+            "customerAddressId": ctx["address"]["customerAddressId"],
+            "districtId": ctx["address"]["districtId"],
+            "latitude": ctx["address"]["latitude"],
+            "longitude": ctx["address"]["longitude"],
+        }
+
+    def _apply_phg_or_tmh(
+        self,
+        ctx: Dict[str, Any],
+        token: str,
+        items: List[Dict[str, Any]],
+        cart_detail: Dict[str, Any],
+        is_phg: bool,
+    ) -> None:
+        loc = self._build_promo_loc_body(ctx)
+        list_ep = "get-promo-hadiah" if is_phg else "get-promo-tebus-murah-hadiah"
+        step_prefix = "6A. PHG" if is_phg else "6B. Fair Hadiah/TMH"
+        resp = self._post_mobile(
+            ctx, f"{step_prefix} List", f"{ctx['baseUrl']}{ctx['cartPrefix']}/api/mobile/cart/{list_ep}", loc, token
+        )
+        j = resp["json"] or {}
+        if resp["code"] >= 400 or str(j.get("status")) != "00":
+            ctx["warnings"].append(f"{step_prefix} List gagal/kosong.")
+            return
+        if not ctx["isXpress"]:
+            ctx["warnings"].append(f"ATC otomatis {step_prefix} saat ini khusus Xpress.")
+            return
+
+        candidates = self._flatten_promo_list(
+            j.get("data"), ["listHadiah", "hadiah", "tebusMurah", "listTebusMurah", "content"]
+        )
+        grouped: Dict[str, List[Dict[str, Any]]] = {}
+        for it in items:
+            parts = str(it.get("packet") or "").split("-")
+            code = parts[-1].strip().upper() if len(parts) >= 2 else str(it.get("plu") or "")
+            grouped.setdefault(code, []).append(it)
+
+        for code, grp_items in grouped.items():
+            plus = [str(x.get("plu") or "") for x in grp_items]
+            matched = self._find_matching_promo(candidates, code, plus)
+            if not matched:
+                ctx["warnings"].append(f"Promo '{code}' tidak ditemukan di daftar eligible server.")
+                continue
+            targets = self._build_promo_targets(matched, grp_items, is_phg)
+            if not targets:
+                ctx["warnings"].append(f"Target PLU untuk promo '{code}' tidak cocok dengan daftar server.")
+                continue
+            products_in_cart = cart_detail.get("products") or []
+            fallback_cd_id = (
+                (products_in_cart[0].get("cartDetailId") or products_in_cart[0].get("id") or 0)
+                if products_in_cart
+                else 0
+            )
+            atc_body = dict(loc)
+            atc_body.update(
+                {
+                    "promoId": matched.get("promoId") or matched.get("id"),
+                    "promoCode": matched.get("promoCode") or code,
+                    "cartDetailId": matched.get("cartDetailId") or fallback_cd_id,
+                    "listItemTarget": targets,
+                }
+            )
+            atc_ep = "product-hadiah" if is_phg else "tebus-murah-hadiah"
+            atc_resp = self._post_mobile(
+                ctx,
+                f"{step_prefix} ATC ({atc_body['promoCode']})",
+                f"{ctx['baseUrl']}{ctx['cartPrefix']}/api/mobile/cart/add-to-cart/{atc_ep}",
+                atc_body,
+                token,
+            )
+            aj = atc_resp["json"] or {}
+            if atc_resp["code"] >= 400 or (aj.get("status") is not None and str(aj.get("status")) != "00"):
+                ctx["warnings"].append(f"ATC {step_prefix} '{code}' ditolak: {atc_resp['text'][:150]}")
+
+    def _apply_dab_promo(self, ctx: Dict[str, Any], token: str, dab_rule: Dict[str, Any]) -> None:
+        loc = self._build_promo_loc_body(ctx)
+        list_body = {
+            "fairDabPromoId": None,
+            "fairExclusivePromoId": None,
+            "districtId": loc["districtId"],
+            "latitude": loc["latitude"],
+            "longitude": loc["longitude"],
+            "mode": loc["mode"],
+            "storeCode": loc["storeCode"],
+        }
+        resp = self._post_mobile(
+            ctx,
+            "6C. List DAB",
+            f"{ctx['baseUrl']}{ctx['cartPrefix']}/api/mobile/cart/get-promo-diskon-alat-bayar?claimType=NON_COUPON",
+            list_body,
+            token,
+        )
+        j = resp["json"] or {}
+        if resp["code"] >= 400 or str(j.get("status")) != "00":
+            ctx["warnings"].append("List DAB gagal/kosong.")
+            return
+        candidates = self._flatten_promo_list(j.get("data"), ["content", "fairDab", "listDab"])
+        target_code = str(dab_rule.get("code") or "").upper()
+        matched = next(
+            (p for p in candidates if str(p.get("promoCode") or p.get("code") or "").upper() == target_code),
+            candidates[0] if candidates else None,
+        )
+        if not matched:
+            ctx["warnings"].append(f"Promo DAB '{target_code}' tidak ditemukan di daftar server.")
+            return
+        use_body = dict(loc)
+        use_body["fairDabPromoId"] = matched.get("promoId") or matched.get("id")
+        use_resp = self._post_mobile(
+            ctx,
+            f"6C. Use DAB ({target_code})",
+            f"{ctx['baseUrl']}{ctx['cartPrefix']}/api/mobile/cart/use-promo-diskon-alat-bayar",
+            use_body,
+            token,
+        )
+        uj = use_resp["json"] or {}
+        if use_resp["code"] >= 400 or (uj.get("status") is not None and str(uj.get("status")) != "00"):
+            ctx["warnings"].append(f"Use DAB '{target_code}' gagal: {use_resp['text'][:150]}")
+
+    def _fetch_store_slot_xpress(self, ctx: Dict[str, Any], token: str) -> None:
+        phys = ctx["physicalStoreCode"] or ctx["store0"] or ctx["svcCfg"].get("KODE_TOKO") or "TREH"
+        url = f"{ctx['baseUrl']}/catalog-xpress/api/mobile/stores/slot/{urllib.parse.quote(str(phys))}"
+        resp = self._get_mobile(ctx, "8. Get Store Slot Xpress", url, token)
+        self._assert_mobile_ok("8. Get Store Slot Xpress", resp)
+        slots = (((resp["json"] or {}).get("data")) or {}).get("regularShippingSlots") or []
+        if slots:
+            ctx["slotDate"] = slots[0].get("date") or datetime.date.today().strftime("%Y-%m-%d")
+            opts = slots[0].get("timeOptions") or []
+            active_opt = next((t for t in opts if t.get("active") is True), opts[0] if opts else None)
+            if active_opt:
+                ctx["slotOption"] = active_opt.get("type") or ""
+
+    def _fetch_shipping_id_xtra(
+        self, ctx: Dict[str, Any], token: str, mapped_products: List[Dict[str, Any]]
+    ) -> Any:
+        body = {
+            "storeCode": ctx["storeCode"],
+            "customerAddressId": ctx["address"]["customerAddressId"],
+            "latitude": ctx["address"]["latitude"],
+            "longitude": ctx["address"]["longitude"],
+            "products": mapped_products,
+        }
+        resp = self._post_mobile(
+            ctx, "8. Get Shipping List Xtra", f"{ctx['baseUrl']}/cart/api/mobile/cart/shipping-list", body, token
+        )
+        self._assert_mobile_ok("8. Get Shipping List Xtra", resp)
+        s_list = (((resp["json"] or {}).get("data")) or {}).get("shippingList") or []
+        if s_list:
+            return s_list[0].get("shippingId") or s_list[0].get("id") or 1
+        return 1
+
+    def _checkout_cart(
+        self, ctx: Dict[str, Any], token: str, mapped_products: List[Dict[str, Any]], shipping_id: Any
+    ) -> Dict[str, str]:
+        if ctx["isXpress"]:
+            body = {
+                "customerAddressId": str(ctx["address"]["customerAddressId"] or ""),
+                "districtId": str(ctx["address"]["districtId"] or ""),
+                "latitude": str(ctx["address"]["latitude"] or ""),
+                "longitude": str(ctx["address"]["longitude"] or ""),
+                "mode": ctx["svcCfg"].get("MODE") or "DELIVERY",
+                "products": mapped_products,
+                "shippingId": str(shipping_id or "1"),
+                "slotDate": ctx["slotDate"] or datetime.date.today().strftime("%Y-%m-%d"),
+                "slotOption": ctx["slotOption"] or "",
+                "storeCode": ctx["storeCode"],
+            }
+        else:
+            body = {
+                "customerAddressId": ctx["address"]["customerAddressId"],
+                "lastDabStatus": "DEFAULT",
+                "latitude": ctx["address"]["latitude"],
+                "longitude": ctx["address"]["longitude"],
+                "products": mapped_products,
+                "shippingId": shipping_id or 1,
+                "storeCode": ctx["storeCode"],
+            }
+
+        url = f"{ctx['baseUrl']}{ctx['cartPrefix']}/api/mobile/cart/checkout"
+        resp = self._post_mobile(ctx, "9. Cart Checkout", url, body, token)
+        self._assert_mobile_ok("9. Cart Checkout", resp)
+
+        data = ((resp["json"] or {}).get("data")) or {}
+        payment_url = data.get("urlPaymentMobileSiteView") or data.get("urlPaymentWebView") or ""
+        q = urllib.parse.parse_qs(urllib.parse.urlsplit(payment_url).query)
+        sctpcid = (q.get("SCTPCID", [""])[0]) or data.get("transactionCode") or ""
+        pcid = (q.get("pcid", [""])[0]) or "klikidmuat"
+
+        if not payment_url or not sctpcid:
+            raise KlikApiError(
+                "9. Cart Checkout", f"urlPaymentMobileSiteView/SCTPCID tidak ditemukan: {resp['text'][:250]}"
+            )
+
+        m = re.match(r"^(https?://[^?]+?)/Payments", payment_url, re.IGNORECASE)
+        pc_base = m.group(1) if m else payment_url.split("?")[0].rstrip("/")
+        return {"paymentUrl": payment_url, "pcBaseUrl": pc_base, "sctpcid": sctpcid, "pcid": pcid}
+
+    def _submit_payment_center(self, ctx: Dict[str, Any], checkout_res: Dict[str, str]) -> None:
+        page_resp = self._fetch_raw(
+            ctx,
+            "10. Get Payment Center Page",
+            "GET",
+            checkout_res["paymentUrl"],
+            None,
+            {"User-Agent": "Mozilla/5.0"},
+            use_pc_session=True,
+        )
+        if page_resp["code"] >= 400:
+            raise KlikApiError(
+                "10. Get Payment Center Page", f"HTTP {page_resp['code']}: {page_resp['text'][:200]}"
+            )
+
+        submit_url = f"{checkout_res['pcBaseUrl']}/Payments/SubmitPayment?SCTPCID={urllib.parse.quote(checkout_res['sctpcid'])}"
+        g = ctx["generalCfg"]
+        submit_body = {
+            "PaymentTypeCode": g.get("PAYMENT_TYPE_CODE") or "RKPON",
+            "TotalAmount": str(ctx["totalHarga"]),
+            "Token": "",
+            "IsCoupon": "0",
+            "IsPaymentPartial": 0,
+            "WalletAmmount": "0",
+            "WalletPassword": "",
+            "IsVA": False,
+            "PaymentTypeName": g.get("PAYMENT_TYPE_NAME") or "CIMB Niaga Rekening Ponsel (Octo Pay)",
+            "IsFlashSale": "False",
+            "emailCustomer": g.get("PAYMENT_EMAIL") or "m.andreansyahtesting@gmail.com",
+            "CashTag": "",
+            "useCoin": False,
+            "usePoint": False,
+            "partialPointOVO": "0",
+            "partialGopaySaldo": "0",
+            "PartialGopayLaterSaldo": "0",
+            "potentialCoinShopee": "0",
+            "Source": g.get("PAYMENT_SOURCE") or "MobileSite-Ios",
+            "Client": checkout_res["pcid"] or "klikidmuat",
+            "isTenorFullPayment": True,
+        }
+        submit_resp = self._fetch_raw(
+            ctx,
+            "11. Submit Payment (Lunas)",
+            "POST",
+            submit_url,
+            json.dumps(submit_body, separators=(",", ":"), ensure_ascii=False),
+            {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
+            use_pc_session=True,
+        )
+        sj = submit_resp["json"] or {}
+        if submit_resp["code"] >= 400 or (
+            sj.get("ResponseMessage") and str(sj.get("ResponseMessage")).lower() != "success"
+        ):
+            raise KlikApiError(
+                "11. Submit Payment (Lunas)",
+                f"HTTP {submit_resp['code']}: {sj.get('ResponseMessage') or submit_resp['text'][:250]}",
+            )
+
+    def _fetch_latest_order(self, ctx: Dict[str, Any], token: str) -> Dict[str, str]:
+        until_date = ctx["slotDate"] or datetime.date.today().strftime("%Y-%m-%d")
+        body = {
+            "from": "1970-01-01",
+            "orderType": "XPRESS" if ctx["isXpress"] else "XTRA",
+            "page": 0,
+            "size": 100,
+            "status": [],
+            "until": until_date,
+        }
+        url = f"{ctx['baseUrl']}/order-es/api/mobile/get-order-list"
+        resp = self._post_mobile(ctx, "12. Get Order List", url, body, token)
+        self._assert_mobile_ok("12. Get Order List", resp)
+        content = ((((resp["json"] or {}).get("data")) or {}).get("orderBeanList") or {}).get("content") or []
+
+        if not content:
+            time.sleep(2.0)
+            resp = self._post_mobile(ctx, "12. Get Order List (Retry)", url, body, token)
+            self._assert_mobile_ok("12. Get Order List (Retry)", resp)
+            content = ((((resp["json"] or {}).get("data")) or {}).get("orderBeanList") or {}).get("content") or []
+
+        if not content:
+            raise KlikApiError("12. Get Order List", "Order tidak ditemukan setelah Submit Payment.")
+
+        return {
+            "salesOrderNo": content[0].get("salesOrderNo") or "",
+            "orderId": content[0].get("orderId") or "",
+        }
+
+    def _refund_order(self, ctx: Dict[str, Any], transactions: List[Dict[str, Any]]) -> Dict[str, Any]:
+        agg: Dict[str, Dict[str, Any]] = {}
+        for it in transactions:
+            plu = str(it.get("plu") or "").strip()
+            if not plu:
+                continue
+            entry = agg.setdefault(plu, {"plu": plu, "qtyBefore": 0, "qtyAfter": 0})
+            entry["qtyBefore"] += int(float(it.get("qtyBeli") or 0))
+            entry["qtyAfter"] += int(float(it.get("qtyAktual") or 0))
+
+        aggregated = list(agg.values())
+        total_after = sum(x["qtyAfter"] for x in aggregated)
+        is_full_refund = total_after == 0
+        diff_items = [x for x in aggregated if x["qtyAfter"] < x["qtyBefore"]]
+        reason = ctx["generalCfg"].get("REFUND_REASON") or "Expired Product"
+
+        if not diff_items:
+            ctx["warnings"].append("Semua Qty Aktual == Qty Beli, step Refund dilewati.")
+            return {"isFullRefund": False, "skipped": True, "refundAmount": 0}
+
+        if ctx["isXpress"]:
+            items_payload = [
+                {
+                    "PLU": it["plu"],
+                    "PromoCode": "string",
+                    "QtyAfter": it["qtyAfter"],
+                    "QtyBefore": it["qtyBefore"],
+                    "QtyAfterKonversi": None,
+                    "QtyBeforeKonversi": None,
+                }
+                for it in diff_items
+            ]
+            inq_body = {
+                "ApiKey": ctx["creds"]["SD7_EDIT_API_KEY"],
+                "ApiPassword": ctx["creds"]["SD7_EDIT_API_PASSWORD"],
+                "OrderNo": ctx["salesOrderNo"],
+                "RpBayar": str(ctx["totalHarga"]),
+                "Items": items_payload,
+            }
+            inq_resp = self._post_json(
+                ctx,
+                "13. Inquiry Refund Amount",
+                f"{ctx['baseUrl']}/order-xpress/api/open/v1/store/inquiry-refund-amount",
+                inq_body,
+            )
+            ij = inq_resp["json"] or {}
+            if (
+                inq_resp["code"] >= 400
+                or not ij
+                or (ij.get("RespCode") is not None and str(ij.get("RespCode")) != "00")
+                or ij.get("IsSuccess") is False
+            ):
+                raise KlikApiError(
+                    "13. Inquiry Refund Amount", f"HTTP {inq_resp['code']}: {inq_resp['text'][:300]}"
+                )
+
+            raw_detail = ij.get("RespDetail")
+            if isinstance(raw_detail, str):
+                res_detail = json.loads(raw_detail)
+            elif isinstance(raw_detail, dict):
+                res_detail = raw_detail
+            else:
+                res_detail = ij.get("data") or ij
+
+            refund_sig = res_detail.get("signature") or ""
+            refund_amt = res_detail.get("refund", 0)
+            refund_order_no = res_detail.get("trxId") or ctx["salesOrderNo"]
+
+            edit_body = {
+                "APIKey": ctx["creds"]["SD7_EDIT_API_KEY"],
+                "APIPassword": ctx["creds"]["SD7_EDIT_API_PASSWORD"],
+                "OrderNo": refund_order_no,
+                "Signature": refund_sig,
+                "AmountEdited": refund_amt,
+                "RefundReason": reason,
+                "Items": items_payload,
+            }
+            edit_resp = self._post_json(
+                ctx,
+                "14. Edit Order (Partial Refund)",
+                f"{ctx['baseUrl']}/order-xpress/api/open/v1/store/edit-order",
+                edit_body,
+            )
+            ej = edit_resp["json"] or {}
+            if edit_resp["code"] >= 400 or ej.get("IsSuccess") is False or (
+                ej.get("RespCode") is not None and str(ej.get("RespCode")) != "00"
+            ):
+                raise KlikApiError(
+                    "14. Edit Order (Partial Refund)", f"HTTP {edit_resp['code']}: {edit_resp['text'][:300]}"
+                )
+            return {"isFullRefund": is_full_refund, "skipped": False, "refundAmount": refund_amt}
+
+        # Xtra Available Quantity
+        avail_body = {
+            "ClientID": ctx["creds"]["WH_CLIENT_ID"],
+            "Password": ctx["creds"]["WH_PASSWORD"],
+            "NO_PESANAN": ctx["salesOrderNo"],
+            "STATUS": "01",
+            "CONFIRM_ACTION": reason,
+            "Products": [
+                {
+                    "KODE_PLU": it["plu"],
+                    "QTY": it["qtyAfter"],
+                    "KETERANGAN": "Stok tidak mencukupi" if it["qtyAfter"] < it["qtyBefore"] else "",
+                }
+                for it in aggregated
+            ],
+            "REASON": reason,
+        }
+        avail_resp = self._post_json(
+            ctx,
+            "14. Xtra Edit Order (Available Qty)",
+            f"{ctx['baseUrl']}/order/api/open/v1/order/available-quantity",
+            avail_body,
+        )
+        aj = avail_resp["json"] or {}
+        if avail_resp["code"] >= 400 or aj.get("IsSuccess") is False:
+            raise KlikApiError(
+                "14. Xtra Edit Order (Available Qty)", f"HTTP {avail_resp['code']}: {avail_resp['text'][:300]}"
+            )
+        return {"isFullRefund": is_full_refund, "skipped": False, "refundAmount": ""}
+
+    def _update_status_until_delivered(self, ctx: Dict[str, Any], api_config: Dict[str, Any]) -> str:
+        now_dt = datetime.datetime.now()
+        add_time = now_dt.strftime("%d%m%Y")
+
+        if ctx["isXpress"]:
+            steps = api_config.get("xpressStatuses") or [
+                {"status": "1.2", "deskripsi": "Pesanan diproses"},
+                {"status": "1.2.3", "deskripsi": "Pesanan siap diantar"},
+                {"status": "1.2.3.0", "deskripsi": "Driver Assigned (Menuju lokasi jemput)"},
+                {"status": "1.2.3.0.1", "deskripsi": "Pesanan dalam perjalanan"},
+                {"status": "1.2.3.3", "deskripsi": "Driver sudah tiba di tujuan"},
+            ]
+            kode_toko = ctx["physicalStoreCode"] or ctx["store0"] or ctx["svcCfg"].get("KODE_TOKO") or "TREH"
+            last_label = ""
+            for idx, st in enumerate(steps):
+                ts = datetime.datetime.now().strftime("%Y/%m/%d %H:%M:%S")
+                body = {
+                    "TrxID": ctx["salesOrderNo"],
+                    "ClientID": ctx["creds"]["SD7_STATUS_CLIENT_ID"],
+                    "Password": ctx["creds"]["SD7_STATUS_PASSWORD"],
+                    "KodeToko": kode_toko,
+                    "AddTime": add_time,
+                    "ErrCode": "",
+                    "ErrDetail": "",
+                    "Status": str(st["status"]),
+                    "Deskripsi": st.get("deskripsi") or "",
+                    "Keterangan": "",
+                    "UpdTime": ts,
+                    "TanggalCetakStruk": ts,
+                    "IsExpired": False,
+                    "AlasanTerlambat": None,
+                    "NamaPenerima": "",
+                    "Sumber": None,
+                    "VerificationPin": "",
+                    "MaxPickUpDate": None,
+                    "AmountCancel": 0.0,
+                    "SignatureCancelOrder": "",
+                    "DeliveryCancelReason": "",
+                    "FinalAmount": None,
+                    "Nama_Driver": "",
+                    "Nomor_Telepon": "",
+                    "Plat_Nomor_Kendaraan": "",
+                    "Nama_Toko": "",
+                }
+                step_name = f"15.{idx + 1} Xpress Status {st['status']} ({st.get('deskripsi', '')})"
+                resp = self._post_json(
+                    ctx, step_name, f"{ctx['baseUrl']}/order-xpress/api/open/v1/store/update-order-status", body
+                )
+                rj = resp["json"] or {}
+                if resp["code"] >= 400 or rj.get("IsSuccess") is False or (
+                    rj.get("RespCode") is not None and str(rj.get("RespCode")) != "00"
+                ):
+                    raise KlikApiError(step_name, f"HTTP {resp['code']}: {resp['text'][:250]}")
+                last_label = f"{st['status']} - {st.get('deskripsi', '')}"
+                if idx < len(steps) - 1 and ctx["delaySec"] > 0:
+                    time.sleep(ctx["delaySec"])
+            return last_label
+
+        # Xtra Status Sequence
+        steps = api_config.get("xtraStatuses") or [
+            {
+                "action": "PROSES",
+                "statusNumber": "3.1",
+                "statusDesc": "Pesanan sedang diproses",
+                "statusDescDetail": "Cetak stiker pesanan",
+            },
+            {"action": "LIVE_TRACKING", "statusNumber": None, "statusDesc": "Update Live Tracking IPP", "statusDescDetail": ""},
+            {
+                "action": "PDK",
+                "statusNumber": None,
+                "statusDesc": "Pesanan diterima kurir (No. AWB: {{NO_AWB}})",
+                "statusDescDetail": "Pesanan diterima Expedisi (No. AWB: {{NO_AWB}})",
+            },
+            {
+                "action": "CDS",
+                "statusNumber": None,
+                "statusDesc": "Pesanan sudah tiba di tujuan, diterima yang bersangkutan",
+                "statusDescDetail": "Driver sudah tiba ditujuan",
+            },
+        ]
+        no_awb = ctx["svcCfg"].get("NO_AWB") or "AWB178883958518021394"
+        last_label = ""
+        for idx, st in enumerate(steps):
+            ts = datetime.datetime.now().strftime("%Y/%m/%d %H:%M:%S")
+            action_up = str(st.get("action") or "").upper()
+            if action_up == "LIVE_TRACKING":
+                track_body = {
+                    "ApiUser": ctx["creds"].get("IPP_TRACKING_API_USER") or "IPP",
+                    "ApiKey": ctx["creds"].get("IPP_TRACKING_API_KEY") or "",
+                    "OrderNo": ctx["salesOrderNo"],
+                    "TrackNum": ctx["svcCfg"].get("TRACK_NUM") or "36625361",
+                    "TrackingUrl": ctx["svcCfg"].get("TRACKING_URL") or "",
+                    "UpdateTime": ts,
+                }
+                step_name = f"15.{idx + 1} Xtra Live Tracking"
+                resp = self._post_json(ctx, step_name, f"{ctx['baseUrl']}/order/api/open/v1/live-tracking", track_body)
+                if resp["code"] >= 400 or (resp["json"] or {}).get("IsSuccess") is False:
+                    raise KlikApiError(step_name, f"HTTP {resp['code']}: {resp['text'][:250]}")
+                last_label = "LIVE_TRACKING"
+            else:
+                is_courier = action_up in ("PDK", "CDS")
+                desc = str(st.get("statusDesc") or "").replace("{{NO_AWB}}", no_awb)
+                detail = str(st.get("statusDescDetail") or "").replace("{{NO_AWB}}", no_awb)
+                body = {
+                    "ClientID": ctx["creds"]["WH_CLIENT_ID"],
+                    "Password": ctx["creds"]["WH_PASSWORD"],
+                    "NO_PESANAN": ctx["salesOrderNo"],
+                    "STATUS": st.get("action"),
+                    "STATUS_DESC": desc,
+                    "STATUS_NUMBER": st.get("statusNumber") or None,
+                    "Status_Desc_Detail": detail,
+                    "Status_Date": ts,
+                    "NO_AWB": no_awb if is_courier else None,
+                    "NAMA_EXPEDISI": ctx["svcCfg"].get("NAMA_EXPEDISI") or "INDOPAKET",
+                    "SHIPPING_DATE": "" if is_courier else None,
+                    "SHIPPING_TIME": "" if is_courier else None,
+                    "KETERANGAN": "" if is_courier else None,
+                    "Nama_Driver": (ctx["svcCfg"].get("NAMA_DRIVER") or "QA Driver") if is_courier else None,
+                    "Nomor_Telepon": (ctx["svcCfg"].get("NOMOR_TELEPON") or "0805531005") if is_courier else None,
+                    "Plat_Nomor_Kendaraan": (ctx["svcCfg"].get("PLAT_NOMOR_KENDARAAN") or "B 2023 QA") if is_courier else None,
+                    "Kode_Toko": (ctx["svcCfg"].get("KODE_TOKO") or "TRST") if is_courier else None,
+                    "Nama_Toko": (ctx["svcCfg"].get("NAMA_TOKO") or "Sudirman") if is_courier else None,
+                }
+                step_name = f"15.{idx + 1} Xtra Status {st.get('action')}"
+                resp = self._post_json(
+                    ctx, step_name, f"{ctx['baseUrl']}/order/api/open/v1/update-order-status", body
+                )
+                if resp["code"] >= 400 or (resp["json"] or {}).get("IsSuccess") is False:
+                    raise KlikApiError(step_name, f"HTTP {resp['code']}: {resp['text'][:250]}")
+                last_label = f"{st.get('action')} - {desc}"
+
+            if idx < len(steps) - 1 and ctx["delaySec"] > 0:
+                time.sleep(ctx["delaySec"])
+        return last_label
+
+    def _complete_order(self, ctx: Dict[str, Any], token: str) -> None:
+        body = {"orderId": ctx["orderId"], "orderMasterId": ctx["orderId"]}
+        url = f"{ctx['baseUrl']}{ctx['orderPrefix']}/api/mobile/order/complete"
+        resp = self._post_mobile(ctx, "16. Complete Order", url, body, token)
+        self._assert_mobile_ok("16. Complete Order", resp)
+
+    # =========================================================================
+    # HTTP TRANSPORT + SIGNING + REAL-TIME TERMINAL LOGGING
+    # =========================================================================
+
+    def _get_mobile(self, ctx: Dict[str, Any], step_name: str, url: str, token: Optional[str]) -> Dict[str, Any]:
+        self.current_step = step_name
+        path = extract_url_path(url)
+        x_ts = self.timestamp_fn()
+        sig = sign_rsa_sha256(ctx["signing"]["rsaPrivateKey"], ctx["signing"]["getSecretKey"])
+        x_sig = sign_hmac_sha256(ctx["signing"]["hmacSecretKey"], ctx["signing"]["hmacStaticKey"] + path + x_ts)
+        headers = {
+            "Content-Type": "application/json",
+            "apps": ctx["generalCfg"].get("APPS_HEADER_JSON") or DEFAULT_APPS_HEADER,
+            "signature": sig,
+            "x-signature": x_sig,
+            "x-timestamp": x_ts,
+            "User-Agent": "Mozilla/5.0",
+        }
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        return self._fetch_raw(ctx, step_name, "GET", url, None, headers)
+
+    def _post_mobile(
+        self, ctx: Dict[str, Any], step_name: str, url: str, body_obj: Dict[str, Any], token: Optional[str]
+    ) -> Dict[str, Any]:
+        self.current_step = step_name
+        path = extract_url_path(url)
+        x_ts = self.timestamp_fn()
+        sorted_obj = sort_object_keys(body_obj or {})
+        minified_body = json.dumps(sorted_obj, separators=(",", ":"), ensure_ascii=False)
+        sig = sign_rsa_sha256(ctx["signing"]["rsaPrivateKey"], minified_body)
+        x_sig = sign_hmac_sha256(ctx["signing"]["hmacSecretKey"], minified_body + path + x_ts)
+        headers = {
+            "Content-Type": "application/json",
+            "apps": ctx["generalCfg"].get("APPS_HEADER_JSON") or DEFAULT_APPS_HEADER,
+            "signature": sig,
+            "x-signature": x_sig,
+            "x-timestamp": x_ts,
+            "User-Agent": "Mozilla/5.0",
+        }
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        return self._fetch_raw(ctx, step_name, "POST", url, minified_body, headers)
+
+    def _post_json(
+        self, ctx: Dict[str, Any], step_name: str, url: str, body_obj: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        self.current_step = step_name
+        raw_body = json.dumps(body_obj, separators=(",", ":"), ensure_ascii=False)
+        headers = {"Content-Type": "application/json", "accept": "*/*", "User-Agent": "Mozilla/5.0"}
+        return self._fetch_raw(ctx, step_name, "POST", url, raw_body, headers)
+
+    def _fetch_raw(
+        self,
+        ctx: Dict[str, Any],
+        step_name: str,
+        method: str,
+        url: str,
+        payload: Optional[str],
+        headers: Dict[str, str],
+        use_pc_session: bool = False,
+    ) -> Dict[str, Any]:
+        self.current_step = step_name
+        self.hit_counter += 1
+        hit_no = self.hit_counter
+        sess = self.pc_session if use_pc_session else self.mobile_session
+
+        print(f"\n{Colors.DIM}{'─' * 76}{Colors.RESET}")
+        print(f"{Colors.BOLD}[Hit #{hit_no}] {step_name}{Colors.RESET}")
+        print(f"  {Colors.CYAN}→ {method.upper()} {url}{Colors.RESET}")
+        if "x-timestamp" in headers:
+            print(
+                f"  {Colors.DIM}→ x-timestamp: {headers['x-timestamp']} | "
+                f"x-signature: {headers.get('x-signature', '')[:20]}...{Colors.RESET}"
+            )
+        if payload:
+            print(f"  {Colors.DIM}→ Req : {truncate_str(sanitize_for_log(payload), 260)}{Colors.RESET}")
+
+        t0 = time.time()
+        try:
+            resp = sess.request(
+                method=method.upper(),
+                url=url,
+                data=payload.encode("utf-8") if payload is not None else None,
+                headers=headers,
+                timeout=self.timeout_sec,
+            )
+        except Exception as net_exc:
+            elapsed_ms = int((time.time() - t0) * 1000)
+            err_str = str(net_exc)
+            self.log_rows.append(
+                [
+                    datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    ctx["inputSheetName"],
+                    ctx["service"],
+                    ctx["salesOrderNo"] or "-",
+                    step_name,
+                    method.upper(),
+                    url,
+                    "NET_ERR",
+                    "FETCH_EXCEPTION",
+                    truncate_str(sanitize_for_log(payload)),
+                    truncate_str(err_str),
+                ]
+            )
+            print(f"  {Colors.RED}{Colors.BOLD}← ❌ NETWORK ERROR ({elapsed_ms} ms): {err_str}{Colors.RESET}")
+            raise KlikApiError(step_name, f"Gagal terhubung ke {url}: {err_str}")
+
+        elapsed_ms = int((time.time() - t0) * 1000)
+        code = resp.status_code
+        text = resp.text or ""
+        try:
+            parsed_json = resp.json() if text else None
+        except Exception:
+            parsed_json = None
+
+        is_err, summary = self._evaluate_status(code, parsed_json)
+        self.log_rows.append(
+            [
+                datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                ctx["inputSheetName"],
+                ctx["service"],
+                ctx["salesOrderNo"] or "-",
+                step_name,
+                method.upper(),
+                url,
+                code,
+                f"ERR_{code}" if is_err else "OK",
+                truncate_str(sanitize_for_log(payload)),
+                truncate_str(sanitize_for_log(text)),
+            ]
+        )
+
+        is_html = bool(re.match(r"^\s*<!doctype html|^\s*<html", text, re.IGNORECASE))
+        resp_preview = (
+            f"(HTML Page {len(text)} chars)" if is_html else truncate_str(sanitize_for_log(text), 300)
+        )
+
+        if is_err:
+            print(
+                f"  {Colors.RED}{Colors.BOLD}← ❌ HTTP {code} ({elapsed_ms} ms) | {summary}{Colors.RESET}"
+            )
+            print(f"  {Colors.RED}← Detail Request : {sanitize_for_log(payload) or '(empty)'}{Colors.RESET}")
+            print(f"  {Colors.RED}← Detail Response: {sanitize_for_log(text) or '(empty)'}{Colors.RESET}")
+        else:
+            print(f"  {Colors.GREEN}← ✅ HTTP {code} ({elapsed_ms} ms) | {summary}{Colors.RESET}")
+            print(f"  {Colors.DIM}← Resp: {resp_preview}{Colors.RESET}")
+
+        if self.step_by_step:
+            ans = input(
+                f"  {Colors.YELLOW}[Step-by-Step] Tekan Enter untuk lanjut, atau ketik 'q' lalu Enter untuk batal: {Colors.RESET}"
+            ).strip()
+            if ans.lower() == "q":
+                raise KlikApiError(step_name, f"Dihentikan manual oleh user pada Hit #{hit_no}.")
+
+        return {"code": code, "text": text, "json": parsed_json}
+
+    @staticmethod
+    def _evaluate_status(code: int, parsed_json: Any) -> Tuple[bool, str]:
+        is_error = code < 200 or code >= 400
+        parts: List[str] = []
+        if isinstance(parsed_json, dict):
+            if "status" in parsed_json:
+                parts.append(f"status={parsed_json['status']}")
+                if str(parsed_json["status"]) != "00":
+                    is_error = True
+            if "RespCode" in parsed_json:
+                parts.append(f"RespCode={parsed_json['RespCode']}")
+                if str(parsed_json["RespCode"]) != "00":
+                    is_error = True
+            if "IsSuccess" in parsed_json:
+                parts.append(f"IsSuccess={parsed_json['IsSuccess']}")
+                if parsed_json["IsSuccess"] is False:
+                    is_error = True
+            if "ResponseMessage" in parsed_json:
+                parts.append(f"ResponseMessage={parsed_json['ResponseMessage']}")
+                if str(parsed_json["ResponseMessage"]).lower() != "success":
+                    is_error = True
+            msg = (
+                parsed_json.get("message")
+                or parsed_json.get("RespMessage")
+                or parsed_json.get("ErrDetail")
+                or parsed_json.get("error")
+                or ""
+            )
+            if msg:
+                parts.append(f'msg="{str(msg)[:120]}"')
+        return is_error, (" | ".join(parts) if parts else ("ERROR" if is_error else "OK"))
+
+    @staticmethod
+    def _assert_mobile_ok(step_name: str, resp: Dict[str, Any]) -> None:
+        if resp["code"] >= 400:
+            raise KlikApiError(step_name, f"Gagal HTTP {resp['code']}: {resp['text'][:300]}")
+        j = resp["json"]
+        if isinstance(j, dict) and j.get("status") is not None and str(j.get("status")) != "00":
+            raise KlikApiError(
+                step_name, f"Ditolak server (status={j.get('status')}): {j.get('message') or resp['text'][:300]}"
+            )
+
+    @staticmethod
+    def _map_cart_products_for_checkout(cart_detail: Dict[str, Any], store_code: str) -> List[Dict[str, Any]]:
+        products = (cart_detail or {}).get("products") or []
+        fallback_uid = (cart_detail or {}).get("customerId") or (cart_detail or {}).get("userId") or 0
+        mapped = []
+        for item in products:
+            entry: Dict[str, Any] = {
+                "additionalMessageSpecialReq": "",
+                "atcQty": item.get("atcQty", 0) if item.get("atcQty") is not None else 0,
+                "availableQtyStruk": item.get("availableQtyStruk", 0) if item.get("availableQtyStruk") is not None else 0,
+                "cartDetailId": item.get("cartDetailId"),
+                "descriptionList": [],
+                "hasSpecialRequest": False,
+                "hidePrice": item.get("hidePrice", False) if item.get("hidePrice") is not None else False,
+                "imageUrl": str(item.get("imageUrl") or "").replace('"', "'"),
+                "isAvailable": item.get("isAvailable", True) if item.get("isAvailable") is not None else True,
+                "isModified": False,
+                "isOrderDetailVariantExpanded": True,
+                "isQtyAdded": True,
+                "isSelected": item.get("isSelected", True) if item.get("isSelected") is not None else True,
+                "isVariant": item.get("isVariant", False) if item.get("isVariant") is not None else False,
+                "minQty": item.get("minQty", 1) if item.get("minQty") is not None else 1,
+                "normalQty": item.get("normalQty", 0) if item.get("normalQty") is not None else 0,
+                "otherPromo": item.get("otherPromo", 0) if item.get("otherPromo") is not None else 0,
+                "parentPlu": item.get("parentPlu", "0") if item.get("parentPlu") is not None else "0",
+                "plu": item.get("plu"),
+                "price": item.get("price"),
+                "productAdditionals": item.get("productAdditionals") or [],
+                "productDescription": "",
+                "productId": item.get("productId"),
+                "productName": item.get("productName"),
+                "promoQty": item.get("promoQty", 0) if item.get("promoQty") is not None else 0,
+                "promoQtyDiff": item.get("promoQtyDiff", 0) if item.get("promoQtyDiff") is not None else 0,
+                "qty": item.get("qty"),
+                "specialRequestList": [],
+                "stock": item.get("stock"),
+                "stockDiff": item.get("stockDiff", 0) if item.get("stockDiff") is not None else 0,
+                "storeCode": item.get("storeCode") or store_code,
+                "thumbnail": item.get("thumbnail") or "",
+                "userId": item.get("userId") or fallback_uid,
+                "withSr": False,
+            }
+            for opt_key in ("discountText", "discountValue", "finalPrice", "promoCode", "promoType"):
+                if opt_key in item and item[opt_key] is not None:
+                    entry[opt_key] = item[opt_key]
+            mapped.append(entry)
+        return mapped
+
+    @staticmethod
+    def _flatten_promo_list(data: Any, keys: List[str]) -> List[Dict[str, Any]]:
+        if not data:
+            return []
+        if isinstance(data, list):
+            return data
+        out: List[Dict[str, Any]] = []
+        if isinstance(data, dict):
+            for k in keys:
+                arr = data.get(k)
+                if isinstance(arr, list):
+                    out.extend(arr)
+        return out
+
+    @staticmethod
+    def _find_matching_promo(
+        candidates: List[Dict[str, Any]], promo_code: str, plus: List[str]
+    ) -> Optional[Dict[str, Any]]:
+        target = (promo_code or "").upper()
+        if target:
+            by_code = next(
+                (p for p in candidates if str(p.get("promoCode") or p.get("code") or "").upper() == target),
+                None,
+            )
+            if by_code:
+                return by_code
+        for p in candidates:
+            targets = p.get("listItemTarget") or p.get("itemTarget") or p.get("products") or []
+            if any(str(t.get("plu") or t.get("productCode") or "") in plus for t in targets):
+                return p
+        return None
+
+    @staticmethod
+    def _build_promo_targets(
+        matched_promo: Dict[str, Any], items: List[Dict[str, Any]], is_phg: bool
+    ) -> List[Dict[str, Any]]:
+        server_targets = (
+            matched_promo.get("listItemTarget")
+            or matched_promo.get("itemTarget")
+            or matched_promo.get("products")
+            or []
+        )
+        results = []
+        for item in items:
+            plu = str(item.get("plu") or "")
+            mt = next((t for t in server_targets if str(t.get("plu") or t.get("productCode") or "") == plu), None)
+            if mt:
+                entry: Dict[str, Any] = {
+                    "cartDetailPluId": mt.get("cartDetailPluId") or mt.get("id"),
+                    "plu": plu,
+                    "promoQty": int(float(item.get("qtyBeli") or 0)),
+                }
+                if is_phg:
+                    entry["qtyPerStepper"] = mt.get("qtyPerStepper") or 1
+                else:
+                    entry["finalPrice"] = (
+                        mt["finalPrice"] if mt.get("finalPrice") is not None else (mt.get("price") or 0)
+                    )
+                results.append(entry)
+        return results
+
+    @staticmethod
+    def _to_num_or_none(val: Any) -> Optional[Any]:
+        if val is None or str(val).strip() == "":
+            return None
+        s = str(val).strip()
+        try:
+            return int(s) if "." not in s else float(s)
+        except ValueError:
+            return s

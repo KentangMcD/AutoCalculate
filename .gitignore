@@ -1,4 +1,9 @@
-# Ignore local node_modules, clasp auth credentials, and OS files
+# Ignore local node_modules, clasp auth credentials, local API secrets, and OS files
 node_modules/
 .clasprc.json
+ApiSecrets.gs
+local_secrets.py
+bridge_config.json
+__pycache__/
+*.pyc
 .DS_Store

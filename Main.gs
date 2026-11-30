@@ -8,6 +8,11 @@ function onOpen() {
   ui.createMenu("🌟 Simulasi Promo & Refund 🌟")
     .addItem("🧮 Hitung & Buat Tab Result Baru", "calculateAndGenerateResult")
     .addItem("🖨️ Generate Template Tab Input", "generateInputTemplate")
+    .addSeparator()
+    .addItem("🛒 Create Sales Order (ATC → Checkout → Paid)", "createSalesOrderFromInput")
+    .addItem("🔄 Create Sales Order & Refund (+ Status Tiba)", "createSalesOrderAndRefundFromInput")
+    .addItem("⚙️ Generate / Reset Tab API Config", "generateApiConfigTemplate")
+    .addItem("🐍 Info Bridge Python Lokal (Web App)", "showPythonBridgeInfo")
     .addToUi();
 }
 
@@ -54,6 +59,12 @@ function calculateAndGenerateResult() {
     ui.alert(
       "Kalkulasi Berhasil",
       `Tab baru '${newSheet.getName()}' berhasil dibuat!\n\nSeluruh tabel SALES, FULFILLMENT, REFUND, dan Detail Transaksi telah diisi dengan formula Google Sheets aktif step-by-step.`,
+      ui.ButtonSet.OK
+    );
+
+    ui.alert(
+      "WARNING!",
+      `Pastikan kembali perhitungan yang sudah di generate secara manual! `,
       ui.ButtonSet.OK
     );
 
@@ -191,5 +202,86 @@ function generatePluMasterTemplate() {
     );
   } catch (err) {
     ui.alert("Gagal", err.message, ui.ButtonSet.OK);
+  }
+}
+
+/**
+ * Menu Action: Membuat atau mereset tab 'API Config' (store, alamat, payment, credentials, dan urutan status).
+ */
+function generateApiConfigTemplate() {
+  const ui = SpreadsheetApp.getUi();
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+
+  const response = ui.alert(
+    "Konfirmasi Generate Tab API Config",
+    "Apakah Anda yakin ingin membuat/mereset tab 'API Config'?\n\nJika tab 'API Config' sudah ada, isinya akan ditimpa dengan template default (kolom kredensial dikosongkan untuk diisi manual).",
+    ui.ButtonSet.YES_NO
+  );
+
+  if (response !== ui.Button.YES) return;
+
+  try {
+    const builder = new InputTemplateBuilder(ss);
+    const sheet = builder.generateApiConfigSheet();
+    ss.setActiveSheet(sheet);
+
+    ui.alert(
+      "Berhasil",
+      "Tab 'API Config' berhasil dibuat.\n\nSilakan lengkapi kolom Value pada bagian CREDENTIALS:\n- RSA_PRIVATE_KEY_STAGING / UAT & GET_SECRET_KEY_STAGING / UAT\n- SECRET_KEY_STAGING / UAT & STATIC_KEY_STAGING / UAT (untuk x-signature)\n- SD7/WH/IPP credentials sesuai service sebelum menjalankan Create Sales Order.",
+      ui.ButtonSet.OK
+    );
+  } catch (err) {
+    ui.alert("Gagal", err.message, ui.ButtonSet.OK);
+  }
+}
+
+/**
+ * Menu Action: Create Sales Order (Login -> Clear Cart -> ATC -> Checkout -> Paid) dari tab Input aktif.
+ */
+function createSalesOrderFromInput() {
+  _runApiOrderFlow(false);
+}
+
+/**
+ * Menu Action: Create Sales Order & Refund (Login -> Clear Cart -> ATC -> Checkout -> Paid -> Refund -> Update Status Tiba).
+ */
+function createSalesOrderAndRefundFromInput() {
+  _runApiOrderFlow(true);
+}
+
+/**
+ * Helper orkestrator eksekusi Create SO / Create SO & Refund via ApiOrderService.
+ */
+function _runApiOrderFlow(withRefundAndStatus) {
+  const ui = SpreadsheetApp.getUi();
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+
+  try {
+    const activeSheet = ss.getActiveSheet ? ss.getActiveSheet() : null;
+    const loader = new DataLoader(ss, activeSheet);
+    const loaded = loader.loadForApiOrder();
+
+    const apiService = new ApiOrderService(ss);
+    const result = apiService.execute(loaded, withRefundAndStatus);
+
+    const warnSection = result.warnings && result.warnings.length > 0
+      ? `\n\nCatatan/Warning:\n- ${result.warnings.join('\n- ')}`
+      : "";
+
+    const refundLine = (result.refundAmount !== undefined && result.refundAmount !== null && result.refundAmount !== '')
+      ? `\nRefund Amount: ${result.refundAmount}`
+      : "";
+
+    ui.alert(
+      withRefundAndStatus ? "Create SO & Refund Berhasil" : "Create Sales Order Berhasil",
+      `Service: ${loaded.apiInput.service}\nEnvironment: ${loaded.apiInput.environment}\nSales Order No: ${result.salesOrderNo}\nOrder ID: ${result.orderId || '-'}\nTransaction Code: ${result.transactionCode}${refundLine}\nStatus Terakhir: ${result.lastStatus}\n\nDetail request & response tiap step telah dicatat di tab 'API Log'.${warnSection}`,
+      ui.ButtonSet.OK
+    );
+  } catch (err) {
+    ui.alert(
+      "Gagal Eksekusi API Order",
+      `Terjadi kesalahan:\n\n${err.message}\n\nCek detail request & response pada tab 'API Log'.`,
+      ui.ButtonSet.OK
+    );
   }
 }
