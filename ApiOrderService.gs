@@ -769,11 +769,100 @@ class ApiOrderService {
     return { paymentUrl, pcBaseUrl, sctpcid, pcid };
   }
 
+  _parseIdrAmount(raw) {
+    if (raw === null || raw === undefined || typeof raw === 'boolean') return null;
+    if (typeof raw === 'number') {
+      const v = Math.round(raw);
+      return (v >= 100 && v <= 500000000) ? v : null;
+    }
+    let s = String(raw).trim().replace(/^(?:rp\.?|idr)\s*/i, '').trim();
+    if (!s) return null;
+    let val = null;
+    if (/^\d+$/.test(s)) {
+      val = parseInt(s, 10);
+    } else if (/^\d+[.,]\d{1,2}$/.test(s)) {
+      val = parseInt(s.split(/[.,]/)[0], 10);
+    } else if (/^\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?$/.test(s)) {
+      val = parseInt(s.split(',')[0].replace(/\./g, ''), 10);
+    } else if (/^\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?$/.test(s)) {
+      val = parseInt(s.split('.')[0].replace(/,/g, ''), 10);
+    }
+    return (val !== null && !isNaN(val) && val >= 100 && val <= 500000000) ? val : null;
+  }
+
+  _extractTotalAmountFromPcPage(htmlText) {
+    if (!htmlText) return null;
+    const primaryNames = new Set(['totalamount', 'hdntotalamount', 'txttotalamount', 'total_amount', 'hdn_total_amount']);
+    const secondaryNames = new Set(['totalbayar', 'hdntotalbayar', 'grandtotal', 'hdngrandtotal', 'totalpayment', 'hdntotalpayment', 'amounttopay']);
+
+    let secondaryMatch = null;
+    const inputTags = htmlText.match(/<input\b[^>]*>/gi) || [];
+    for (const tag of inputTags) {
+      const idM = tag.match(/\bid\s*=\s*["']([^"']+)["']/i);
+      const nameM = tag.match(/\bname\s*=\s*["']([^"']+)["']/i);
+      const valM = tag.match(/\bvalue\s*=\s*["']([^"']+)["']/i);
+      if (!valM) continue;
+      const amt = this._parseIdrAmount(valM[1]);
+      if (!amt) continue;
+      const identId = idM ? idM[1].trim().toLowerCase() : '';
+      const identName = nameM ? nameM[1].trim().toLowerCase() : '';
+      if (primaryNames.has(identId) || primaryNames.has(identName)) {
+        return { amount: amt, source: `input#${identId || identName}` };
+      }
+      if (!secondaryMatch && (secondaryNames.has(identId) || secondaryNames.has(identName))) {
+        secondaryMatch = { amount: amt, source: `input#${identId || identName}` };
+      }
+    }
+    if (secondaryMatch) return secondaryMatch;
+
+    const jsPatterns = [
+      { re: /["']?TotalAmount["']?\s*[:=]\s*["']?([0-9][0-9.,]*)["']?/g, src: 'js:TotalAmount' },
+      { re: /\b(?:totalAmount|grandTotal|GrandTotal|totalBayar|TotalBayar|totalPayment|TotalPayment)\b\s*[:=]\s*["']?([0-9][0-9.,]*)["']?/g, src: 'js:totalVar' },
+      { re: /\bdata-(?:total-?amount|grand-?total|total-?bayar|amount)\s*=\s*["']([0-9][0-9.,]*)["']/gi, src: 'attr:data-amount' }
+    ];
+    for (const item of jsPatterns) {
+      let m;
+      while ((m = item.re.exec(htmlText)) !== null) {
+        const amt = this._parseIdrAmount(m[1]);
+        if (amt) return { amount: amt, source: item.src };
+      }
+    }
+
+    const visible = htmlText
+      .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ')
+      .replace(/&nbsp;|&#160;/gi, ' ')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\s+/g, ' ');
+    const visPatterns = [
+      /(?:total\s*(?:pembayaran|tagihan|bayar)|grand\s*total)[^0-9]{0,45}?(?:rp\.?|idr)\s*([0-9]{1,3}(?:[.,][0-9]{3})+(?:[.,][0-9]{1,2})?|[0-9]{3,}(?:[.,][0-9]{1,2})?)/i,
+      /(?:total\s*(?:pembayaran|tagihan|bayar)|grand\s*total)\s*:?\s*([0-9]{1,3}(?:\.[0-9]{3})+|[0-9]{4,})/i
+    ];
+    for (const re of visPatterns) {
+      const m = visible.match(re);
+      if (m) {
+        const amt = this._parseIdrAmount(m[1]);
+        if (amt) return { amount: amt, source: 'html:TotalPembayaran' };
+      }
+    }
+    return null;
+  }
+
   submitPaymentCenter(ctx, checkoutRes) {
-    // Step 10: GET Payment Center Page (simpan cookie jika ada)
+    // Step 10: GET Payment Center Page (simpan cookie & ambil TotalAmount asli dari halaman Payment Center)
     const pageResp = this._fetchRaw(ctx, "10. Get Payment Center Page", "get", checkoutRes.paymentUrl, null, {}, true);
     if (pageResp.code >= 400) {
       throw new Error(`Get Payment Center Page gagal (HTTP ${pageResp.code}): ${pageResp.text.slice(0, 200)}`);
+    }
+
+    const extractedPc = this._extractTotalAmountFromPcPage(pageResp.text || "");
+    if (extractedPc) {
+      ctx.totalHarga = extractedPc.amount;
+      if (this.logBuffer.length > 0) {
+        const lastLog = this.logBuffer[this.logBuffer.length - 1];
+        lastLog[10] = `[TotalAmount PaymentCenter=${extractedPc.amount} via ${extractedPc.source}] ` + String(lastLog[10] || '').slice(0, 1650);
+      }
+    } else {
+      ctx.warnings.push(`TotalAmount tidak terdeteksi di HTML Payment Center Page, memakai fallback cart (${ctx.totalHarga}).`);
     }
 
     const pmLower = String(ctx.paymentMethod || 'OctoPay').toLowerCase();
@@ -792,6 +881,10 @@ class ApiOrderService {
       ctx.vaNumber = "-";
       submitLabel = "11. Submit Payment (OctoPay Lunas)";
     }
+
+    // Delay wajib minimal 3 detik sebelum hit API ke-11 Submit Payment
+    const preSubmitDelayMs = Math.max(3000, Number(ctx.delayMs) || 0);
+    this._sleep(preSubmitDelayMs);
 
     // Step 11 / 11A: POST Submit Payment
     const submitUrl = `${checkoutRes.pcBaseUrl}/Payments/SubmitPayment?SCTPCID=${encodeURIComponent(checkoutRes.sctpcid)}`;

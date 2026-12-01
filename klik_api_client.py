@@ -870,9 +870,15 @@ class KlikApiClient:
         self._assert_mobile_ok("9. Cart Checkout", resp)
 
         data = ((resp["json"] or {}).get("data")) or {}
+        for amt_key in ("totalAmount", "grandTotal", "totalPayment", "totalBayar"):
+            parsed_co_amt = self._parse_idr_amount(data.get(amt_key))
+            if parsed_co_amt:
+                ctx["totalHarga"] = parsed_co_amt
+                break
+
         payment_url = data.get("urlPaymentMobileSiteView") or data.get("urlPaymentWebView") or ""
-        q = urllib.parse.parse_qs(urllib.parse.urlsplit(payment_url).query)
-        sctpcid = (q.get("SCTPCID", [""])[0]) or data.get("transactionCode") or ""
+        q = {k.lower(): v for k, v in urllib.parse.parse_qs(urllib.parse.urlsplit(payment_url).query).items()}
+        sctpcid = (q.get("sctpcid", [""])[0]) or data.get("transactionCode") or ""
         pcid = (q.get("pcid", [""])[0]) or "klikidmuat"
 
         if not payment_url or not sctpcid:
@@ -884,6 +890,101 @@ class KlikApiClient:
         pc_base = m.group(1) if m else payment_url.split("?")[0].rstrip("/")
         return {"paymentUrl": payment_url, "pcBaseUrl": pc_base, "sctpcid": sctpcid, "pcid": pcid}
 
+    @staticmethod
+    def _parse_idr_amount(raw: Any) -> Optional[int]:
+        if raw is None or isinstance(raw, bool):
+            return None
+        if isinstance(raw, (int, float)):
+            val = int(round(raw))
+            return val if 100 <= val <= 500_000_000 else None
+        s = str(raw).strip()
+        if not s:
+            return None
+        s = re.sub(r"^(?:rp\.?|idr)\s*", "", s, flags=re.IGNORECASE).strip()
+        val_opt: Optional[int] = None
+        if re.fullmatch(r"\d+", s):
+            val_opt = int(s)
+        elif re.fullmatch(r"\d+[.,]\d{1,2}", s):
+            val_opt = int(re.split(r"[.,]", s)[0])
+        elif re.fullmatch(r"\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?", s):
+            val_opt = int(s.split(",")[0].replace(".", ""))
+        elif re.fullmatch(r"\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?", s):
+            val_opt = int(s.split(".")[0].replace(",", ""))
+        if val_opt is not None and 100 <= val_opt <= 500_000_000:
+            return val_opt
+        return None
+
+    @classmethod
+    def _extract_total_amount_from_pc_page(cls, html_text: str) -> Optional[Tuple[int, str]]:
+        if not html_text:
+            return None
+
+        # 1. Cek elemen <input> hidden/text dengan id atau name TotalAmount / TotalBayar / GrandTotal
+        primary_names = {"totalamount", "hdntotalamount", "txttotalamount", "total_amount", "hdn_total_amount"}
+        secondary_names = {
+            "totalbayar",
+            "hdntotalbayar",
+            "grandtotal",
+            "hdngrandtotal",
+            "totalpayment",
+            "hdntotalpayment",
+            "amounttopay",
+        }
+        secondary_match: Optional[Tuple[int, str]] = None
+        for tag in re.findall(r"<input\b[^>]*>", html_text, flags=re.IGNORECASE):
+            id_m = re.search(r'\bid\s*=\s*["\']([^"\']+)["\']', tag, flags=re.IGNORECASE)
+            name_m = re.search(r'\bname\s*=\s*["\']([^"\']+)["\']', tag, flags=re.IGNORECASE)
+            val_m = re.search(r'\bvalue\s*=\s*["\']([^"\']+)["\']', tag, flags=re.IGNORECASE)
+            if not val_m:
+                continue
+            amt = cls._parse_idr_amount(val_m.group(1))
+            if not amt:
+                continue
+            ident_id = (id_m.group(1).strip().lower() if id_m else "")
+            ident_name = (name_m.group(1).strip().lower() if name_m else "")
+            if ident_id in primary_names or ident_name in primary_names:
+                return amt, f"input#{ident_id or ident_name}"
+            if secondary_match is None and (ident_id in secondary_names or ident_name in secondary_names):
+                secondary_match = (amt, f"input#{ident_id or ident_name}")
+        if secondary_match:
+            return secondary_match
+
+        # 2. Cek variabel JS / JSON model di dalam halaman (mis. TotalAmount: "292700" / "TotalAmount": 292700)
+        js_patterns = [
+            (r'["\']?TotalAmount["\']?\s*[:=]\s*["\']?([0-9][0-9.,]*)["\']?', "js:TotalAmount"),
+            (
+                r'\b(?:totalAmount|grandTotal|GrandTotal|totalBayar|TotalBayar|totalPayment|TotalPayment)\b\s*[:=]\s*["\']?([0-9][0-9.,]*)["\']?',
+                "js:totalVar",
+            ),
+            (
+                r'\bdata-(?:total-?amount|grand-?total|total-?bayar|amount)\s*=\s*["\']([0-9][0-9.,]*)["\']',
+                "attr:data-amount",
+            ),
+        ]
+        for pat, src in js_patterns:
+            for m in re.finditer(pat, html_text):
+                amt = cls._parse_idr_amount(m.group(1))
+                if amt:
+                    return amt, src
+
+        # 3. Cek teks tampilan ringkasan tagihan di HTML (mis. "Total Pembayaran Rp 292.700" / "Total Tagihan Rp292.700")
+        visible = re.sub(r"<(script|style)\b[^>]*>.*?</\1>", " ", html_text, flags=re.IGNORECASE | re.DOTALL)
+        visible = re.sub(r"&nbsp;|&#160;", " ", visible, flags=re.IGNORECASE)
+        visible = re.sub(r"<[^>]+>", " ", visible)
+        visible = re.sub(r"\s+", " ", visible)
+        vis_patterns = [
+            r"(?:total\s*(?:pembayaran|tagihan|bayar)|grand\s*total)[^0-9]{0,45}?(?:rp\.?|idr)\s*([0-9]{1,3}(?:[.,][0-9]{3})+(?:[.,][0-9]{1,2})?|[0-9]{3,}(?:[.,][0-9]{1,2})?)",
+            r"(?:total\s*(?:pembayaran|tagihan|bayar)|grand\s*total)\s*:?\s*([0-9]{1,3}(?:\.[0-9]{3})+|[0-9]{4,})",
+        ]
+        for pat in vis_patterns:
+            m = re.search(pat, visible, flags=re.IGNORECASE)
+            if m:
+                amt = cls._parse_idr_amount(m.group(1))
+                if amt:
+                    return amt, "html:TotalPembayaran"
+
+        return None
+
     def _submit_payment_center(self, ctx: Dict[str, Any], checkout_res: Dict[str, str]) -> None:
         page_resp = self._fetch_raw(
             ctx,
@@ -891,13 +992,35 @@ class KlikApiClient:
             "GET",
             checkout_res["paymentUrl"],
             None,
-            {"User-Agent": "Mozilla/5.0"},
+            {},
             use_pc_session=True,
         )
         if page_resp["code"] >= 400:
             raise KlikApiError(
                 "10. Get Payment Center Page", f"HTTP {page_resp['code']}: {page_resp['text'][:200]}"
             )
+
+        extracted_pc = self._extract_total_amount_from_pc_page(page_resp.get("text") or "")
+        if extracted_pc:
+            pc_amt, pc_src = extracted_pc
+            prev_amt = ctx["totalHarga"]
+            ctx["totalHarga"] = pc_amt
+            print(
+                f"  {Colors.GREEN}💰 TotalAmount dari Payment Center Page ({pc_src}): Rp {pc_amt:,} "
+                f"(estimasi cart sebelumnya: Rp {prev_amt:,}){Colors.RESET}"
+            )
+            if self.log_rows:
+                self.log_rows[-1][10] = f"[TotalAmount PaymentCenter={pc_amt} via {pc_src}] " + str(
+                    self.log_rows[-1][10]
+                )[:1650]
+        else:
+            ctx["warnings"].append(
+                f"TotalAmount tidak terdeteksi di HTML Payment Center Page, memakai fallback cart ({ctx['totalHarga']})."
+            )
+            if self.log_rows:
+                self.log_rows[-1][10] = f"[TotalAmount Fallback={ctx['totalHarga']}] " + str(
+                    self.log_rows[-1][10]
+                )[:1650]
 
         g = ctx["generalCfg"]
         is_mandiri = "mandiri" in ctx["paymentMethod"].lower() or "vtbmri" in ctx["paymentMethod"].lower()
@@ -913,6 +1036,20 @@ class KlikApiClient:
             pay_name = g.get("PAYMENT_TYPE_NAME") or "CIMB Niaga Rekening Ponsel (Octo Pay)"
             ctx["vaNumber"] = "-"
             submit_step_label = "11. Submit Payment (OctoPay Lunas)"
+
+        # Delay wajib minimal 3 detik sebelum hit API ke-11 Submit Payment agar sesi Payment Center siap
+        pre_submit_delay = max(3.0, float(ctx.get("delaySec") or 0))
+        print(f"  {Colors.DIM}⏳ Menunggu {pre_submit_delay:.0f} detik sebelum hit {submit_step_label}...{Colors.RESET}")
+        if self.progress_callback:
+            try:
+                self.progress_callback(
+                    self.hit_counter,
+                    f"Menunggu {int(pre_submit_delay)}s sebelum {submit_step_label}",
+                    str(ctx.get("salesOrderNo") or ""),
+                )
+            except Exception:
+                pass
+        time.sleep(pre_submit_delay)
 
         submit_url = f"{checkout_res['pcBaseUrl']}/Payments/SubmitPayment?SCTPCID={urllib.parse.quote(checkout_res['sctpcid'])}"
         submit_body = {
@@ -944,7 +1081,7 @@ class KlikApiClient:
             "POST",
             submit_url,
             json.dumps(submit_body, separators=(",", ":"), ensure_ascii=False),
-            {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
+            {"Content-Type": "application/json"},
             use_pc_session=True,
         )
         sj = submit_resp["json"] or {}
