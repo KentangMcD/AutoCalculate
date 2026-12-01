@@ -76,7 +76,7 @@ HTTP_CODE=$(curl -s -o /tmp/klik_worker_check.json -w "%{http_code}" \
   -X POST "${WORKER_URL}/worker/claim" \
   -H "Content-Type: application/json" \
   -H "X-Bridge-Token: ${BRIDGE_TOKEN}" \
-  -d '{}')
+  -d '{}' || true)
 
 if [[ "${HTTP_CODE}" != "200" ]]; then
   echo "❌ Gagal terhubung ke Cloudflare Worker (HTTP ${HTTP_CODE}):"

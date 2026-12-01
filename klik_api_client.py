@@ -550,8 +550,11 @@ class KlikApiClient:
                 rec["isAvailable"] = False
 
         shortages: List[str] = []
-        # Saat check_all_items=True, hanya wajibkan base/bundling (karena promo PHG/TMH yg tidak eligible hanya jadi warning),
-        # namun tetap cek apakah ada produk di cart yang isAvailable == False atau stock < qty di cart
+        # Catatan jagaan stok toko KlikIndomaret:
+        # Field `stock` pada get-cart-detail disamarkan oleh backend menjadi:
+        #   0 = stok habis, >= 1 (biasanya 1) = stok tersedia (angka asli toko disembunyikan).
+        # Maka stok dianggap habis/kurang jika: produk gagal masuk cart, qty masuk cart < qty diminta,
+        # isAvailable == False, atau stock <= 0.
         if not check_all_items:
             for plu, req_qty in expected_by_plu.items():
                 c_info = cart_by_plu.get(plu)
@@ -560,20 +563,22 @@ class KlikApiClient:
                 elif (
                     c_info["isAvailable"] is False
                     or c_info["qty"] < req_qty
-                    or (c_info["stock"] is not None and c_info["stock"] < req_qty)
+                    or (c_info["stock"] is not None and c_info["stock"] <= 0)
                 ):
                     stk_lbl = c_info["stock"] if c_info["stock"] is not None else "N/A"
                     shortages.append(
-                        f"PLU {plu} (Diminta: {req_qty}, Masuk Cart: {c_info['qty']}, Stok Real Toko: {stk_lbl})"
+                        f"PLU {plu} (Diminta: {req_qty}, Masuk Cart: {c_info['qty']}, Flag Stok: {stk_lbl}, Available: {c_info['isAvailable']})"
                     )
         else:
             for plu, c_info in cart_by_plu.items():
-                if c_info["isAvailable"] is False or (
-                    c_info["stock"] is not None and c_info["stock"] < c_info["qty"]
+                if (
+                    c_info["isAvailable"] is False
+                    or c_info["qty"] <= 0
+                    or (c_info["stock"] is not None and c_info["stock"] <= 0)
                 ):
                     stk_lbl = c_info["stock"] if c_info["stock"] is not None else "N/A"
                     shortages.append(
-                        f"PLU {plu} (Qty Cart: {c_info['qty']}, Stok Real Toko: {stk_lbl}, Available: {c_info['isAvailable']})"
+                        f"PLU {plu} (Qty Cart: {c_info['qty']}, Flag Stok: {stk_lbl}, Available: {c_info['isAvailable']})"
                     )
 
         if shortages:

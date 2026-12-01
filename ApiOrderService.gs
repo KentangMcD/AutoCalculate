@@ -475,21 +475,23 @@ class ApiOrderService {
     }
 
     const shortages = [];
+    // Field `stock` pada get-cart-detail disamarkan oleh backend toko real:
+    //   0 = stok habis, >= 1 (biasanya 1) = stok tersedia (angka asli toko disembunyikan).
     if (!checkAllItems) {
       for (const [plu, reqQty] of expectedByPlu.entries()) {
         const cInfo = cartByPlu.get(plu);
         if (!cInfo) {
           shortages.push(`PLU ${plu} (Diminta: ${reqQty}, Masuk Cart: 0 / Tidak tersedia di toko)`);
-        } else if (cInfo.isAvailable === false || cInfo.qty < reqQty || (cInfo.stock !== null && cInfo.stock < reqQty)) {
+        } else if (cInfo.isAvailable === false || cInfo.qty < reqQty || (cInfo.stock !== null && cInfo.stock <= 0)) {
           const stkLbl = cInfo.stock !== null ? cInfo.stock : 'N/A';
-          shortages.push(`PLU ${plu} (Diminta: ${reqQty}, Masuk Cart: ${cInfo.qty}, Stok Real Toko: ${stkLbl})`);
+          shortages.push(`PLU ${plu} (Diminta: ${reqQty}, Masuk Cart: ${cInfo.qty}, Flag Stok: ${stkLbl}, Available: ${cInfo.isAvailable})`);
         }
       }
     } else {
       for (const [plu, cInfo] of cartByPlu.entries()) {
-        if (cInfo.isAvailable === false || (cInfo.stock !== null && cInfo.stock < cInfo.qty)) {
+        if (cInfo.isAvailable === false || cInfo.qty <= 0 || (cInfo.stock !== null && cInfo.stock <= 0)) {
           const stkLbl = cInfo.stock !== null ? cInfo.stock : 'N/A';
-          shortages.push(`PLU ${plu} (Qty Cart: ${cInfo.qty}, Stok Real Toko: ${stkLbl}, Available: ${cInfo.isAvailable})`);
+          shortages.push(`PLU ${plu} (Qty Cart: ${cInfo.qty}, Flag Stok: ${stkLbl}, Available: ${cInfo.isAvailable})`);
         }
       }
     }
