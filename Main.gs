@@ -11,6 +11,7 @@ function onOpen() {
     .addSeparator()
     .addItem("🛒 Create Sales Order (ATC → Checkout → Paid)", "createSalesOrderFromInput")
     .addItem("🔄 Create Sales Order & Refund (+ Status Tiba)", "createSalesOrderAndRefundFromInput")
+    .addItem("☁️ Set URL Cloudflare Worker (Server AWS)", "configureCloudflareWorkerUrl")
     .addItem("⚙️ Generate / Reset Tab API Config", "generateApiConfigTemplate")
     .addItem("🐍 Info Bridge Python Lokal (Web App)", "showPythonBridgeInfo")
     .addToUi();
@@ -261,20 +262,29 @@ function _runApiOrderFlow(withRefundAndStatus) {
     const loader = new DataLoader(ss, activeSheet);
     const loaded = loader.loadForApiOrder();
 
-    const apiService = new ApiOrderService(ss);
-    const result = apiService.execute(loaded, withRefundAndStatus);
+    const queueClient = (typeof CloudflareQueueClient !== 'undefined')
+      ? new CloudflareQueueClient(ss)
+      : null;
+    const workerUrl = queueClient ? queueClient.resolveWorkerUrl(loaded.apiConfig) : '';
+
+    const result = workerUrl
+      ? queueClient.executeViaQueue(loaded, withRefundAndStatus, workerUrl)
+      : new ApiOrderService(ss).execute(loaded, withRefundAndStatus);
 
     const warnSection = result.warnings && result.warnings.length > 0
       ? `\n\nCatatan/Warning:\n- ${result.warnings.join('\n- ')}`
       : "";
 
+    const vaLine = (result.vaNumber && result.vaNumber !== '-')
+      ? `\nVA Number: ${result.vaNumber}`
+      : "";
     const refundLine = (result.refundAmount !== undefined && result.refundAmount !== null && result.refundAmount !== '')
       ? `\nRefund Amount: ${result.refundAmount}`
       : "";
 
     ui.alert(
       withRefundAndStatus ? "Create SO & Refund Berhasil" : "Create Sales Order Berhasil",
-      `Service: ${loaded.apiInput.service}\nEnvironment: ${loaded.apiInput.environment}\nSales Order No: ${result.salesOrderNo}\nOrder ID: ${result.orderId || '-'}\nTransaction Code: ${result.transactionCode}${refundLine}\nStatus Terakhir: ${result.lastStatus}\n\nDetail request & response tiap step telah dicatat di tab 'API Log'.${warnSection}`,
+      `Service: ${loaded.apiInput.service}\nEnvironment: ${loaded.apiInput.environment}\nPayment: ${loaded.apiInput.paymentMethod || 'OctoPay'}\nSales Order No: ${result.salesOrderNo}\nOrder ID: ${result.orderId || '-'}\nTransaction Code: ${result.transactionCode}${vaLine}${refundLine}\nStatus Terakhir: ${result.lastStatus}\n\nDetail request & response tiap step telah dicatat di tab 'API Log'.${warnSection}`,
       ui.ButtonSet.OK
     );
   } catch (err) {

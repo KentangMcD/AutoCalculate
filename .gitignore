@@ -4,6 +4,9 @@ node_modules/
 ApiSecrets.gs
 local_secrets.py
 bridge_config.json
+.worker.env
+.venv/
+venv/
 __pycache__/
 *.pyc
 .DS_Store

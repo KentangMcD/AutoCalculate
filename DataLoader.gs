@@ -388,10 +388,12 @@ class DataLoader {
       password: '',
       service: 'Xpress',
       environment: 'https://api-klik-dev.klikindomaret.net',
+      paymentMethod: 'OctoPay',
       outputCells: {
         salesOrderNo: null,
         orderId: null,
         transactionCode: null,
+        vaNumber: null,
         refundAmount: null,
         lastStatus: null,
         lastUpdated: null
@@ -412,12 +414,19 @@ class DataLoader {
           if (val) result.service = val.toLowerCase() === 'xtra' ? 'Xtra' : 'Xpress';
         } else if (label === 'environment') {
           if (val) result.environment = val.replace(/\/+$/, '');
+        } else if (label === 'payment method' || label === 'payment') {
+          if (val) {
+            const vl = val.toLowerCase();
+            result.paymentMethod = (vl.includes('mandiri') || vl.includes('vtbmri')) ? 'VA Mandiri' : 'OctoPay';
+          }
         } else if (label === 'sales order no') {
           result.outputCells.salesOrderNo = { row: r + 1, col: c + 2 };
         } else if (label === 'order id') {
           result.outputCells.orderId = { row: r + 1, col: c + 2 };
         } else if (label === 'transaction code' || label === 'transaction code (sctpcid)') {
           result.outputCells.transactionCode = { row: r + 1, col: c + 2 };
+        } else if (label === 'va number' || label === 'no va') {
+          result.outputCells.vaNumber = { row: r + 1, col: c + 2 };
         } else if (label === 'refund amount') {
           result.outputCells.refundAmount = { row: r + 1, col: c + 2 };
         } else if (label === 'last status') {

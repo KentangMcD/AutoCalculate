@@ -1,9 +1,9 @@
 """
 klik_api_client.py
 Client Python lokal untuk mengeksekusi end-to-end API KlikIndomaret v2 (Xpress & Xtra):
-  Login -> Address -> Delete Cart -> Search Store & Dummy Stock -> Add to Cart (+ Promo)
-  -> Get Cart Detail -> Store Slot / Shipping List -> Checkout -> Payment Center Lunas
-  -> Get Order List -> Inquiry Refund & Edit Order / Available Qty -> Update Status -> Complete Order
+  Login -> Address -> Delete Cart -> Search Store -> Add to Cart (+ Validasi Stok Real & Promo)
+  -> Get Cart Detail -> Store Slot / Shipping List -> Checkout -> Payment Center (OctoPay / VA Mandiri)
+  -> Get Order List -> Inquiry Refund & Edit Order / Available Qty -> Update Status -> Complete -> Logout
 """
 
 import base64
@@ -12,6 +12,7 @@ import hashlib
 import hmac
 import json
 import os
+import random
 import re
 import time
 import urllib.parse
@@ -117,12 +118,14 @@ class KlikApiClient:
         timeout_sec: int = 45,
         timestamp_fn: Optional[Callable[[], str]] = None,
         session: Optional[requests.Session] = None,
+        progress_callback: Optional[Callable[[int, str, str], None]] = None,
     ):
         self.step_by_step = step_by_step
         self.timeout_sec = timeout_sec
         self.timestamp_fn = timestamp_fn or (lambda: str(int(time.time() * 1000)))
         self.mobile_session = session or requests.Session()
         self.pc_session = session or requests.Session()
+        self.progress_callback = progress_callback
         self.log_rows: List[List[Any]] = []
         self.hit_counter = 0
         self.current_step = "Inisialisasi"
@@ -154,12 +157,19 @@ class KlikApiClient:
         self._validate_credentials(signing, is_xpress, with_refund, creds)
 
         delay_ms = int(general_cfg.get("DELAY_MS_BETWEEN_STEPS") or 1000)
+        raw_pm = str(api_input.get("paymentMethod") or "OctoPay").strip()
+        payment_method = (
+            "VA Mandiri"
+            if ("mandiri" in raw_pm.lower() or "vtbmri" in raw_pm.lower())
+            else "OctoPay"
+        )
 
         ctx: Dict[str, Any] = {
             "inputSheetName": input_sheet_name,
             "baseUrl": base_url,
             "service": "Xpress" if is_xpress else "Xtra",
             "isXpress": is_xpress,
+            "paymentMethod": payment_method,
             "cartPrefix": "/cart-xpress" if is_xpress else "/cart",
             "orderPrefix": "/order-xpress" if is_xpress else "/order",
             "svcCfg": svc_cfg,
@@ -183,6 +193,7 @@ class KlikApiClient:
             "salesOrderNo": "",
             "orderId": "",
             "transactionCode": "",
+            "vaNumber": "-",
             "refundAmount": "",
             "phoneNumber": str(api_input.get("phoneNumber") or ""),
             "deviceId": general_cfg.get("DEVICE_ID") or "WA175576336667864389",
@@ -200,6 +211,7 @@ class KlikApiClient:
         )
         print(f"   Tab Input   : {Colors.BOLD}{input_sheet_name}{Colors.RESET}")
         print(f"   Environment : {Colors.CYAN}{base_url}{Colors.RESET} (Key Profile: {signing['envSuffix']})")
+        print(f"   Payment     : {Colors.BOLD}{payment_method}{Colors.RESET}")
         print(f"   Phone       : {api_input.get('phoneNumber')}")
         print(f"{Colors.BOLD}{Colors.CYAN}{'=' * 76}{Colors.RESET}")
 
@@ -218,14 +230,11 @@ class KlikApiClient:
             # 3. Delete Cart
             self._delete_cart(ctx, token)
 
-            # 4 & 5. Search Store + Optional Dummy Stock (Xpress)
+            # 4. Search Store (Xpress — tanpa Inject Dummy Stock, menggunakan stok real toko)
             if is_xpress:
                 self._search_store_xpress(ctx, token)
-                auto_dummy = str(general_cfg.get("AUTO_INJECT_DUMMY_STOCK") or "Y").upper() != "N"
-                if auto_dummy:
-                    self._inject_dummy_stock_xpress(ctx, token, transactions)
 
-            # 6. Add to Cart (Base/Bundling) + Promo Items
+            # 5. Add to Cart (Base/Bundling) + Validasi Stok Real + Promo Items
             atc_data = self._add_base_items_to_cart(ctx, token, transactions)
             if atc_data.get("cartId"):
                 ctx["cartId"] = atc_data["cartId"]
@@ -233,11 +242,13 @@ class KlikApiClient:
             if sel_store.get("physicalStoreCode"):
                 ctx["physicalStoreCode"] = sel_store["physicalStoreCode"]
 
-            cart_detail = self._get_cart_detail(ctx, token, "7A. Get Cart Detail (Pre-Promo)")
+            cart_detail = self._get_cart_detail(ctx, token, "6A. Get Cart Detail (Cek Stok Real)")
+            self._validate_real_stock(ctx, transactions, cart_detail, check_all_items=False)
             self._apply_promo_items_to_cart(ctx, token, transactions, promo_rules, cart_detail)
 
             # 7. Get Cart Detail Final
             cart_detail = self._get_cart_detail(ctx, token, "7. Get Cart Detail")
+            self._validate_real_stock(ctx, transactions, cart_detail, check_all_items=True)
             mapped_products = self._map_cart_products_for_checkout(cart_detail, ctx["storeCode"])
             cart_total = int(float(cart_detail.get("totalAmount") or 0))
             shipping_fee_raw = cart_detail.get("shippingFee")
@@ -277,6 +288,7 @@ class KlikApiClient:
                     "salesOrderNo": ctx["salesOrderNo"],
                     "orderId": ctx["orderId"],
                     "transactionCode": ctx["transactionCode"],
+                    "vaNumber": ctx["vaNumber"],
                     "refundAmount": ctx["refundAmount"],
                     "lastStatus": "PAID (LUNAS)",
                     "warnings": ctx["warnings"],
@@ -302,6 +314,7 @@ class KlikApiClient:
                     "salesOrderNo": ctx["salesOrderNo"],
                     "orderId": ctx["orderId"],
                     "transactionCode": ctx["transactionCode"],
+                    "vaNumber": ctx["vaNumber"],
                     "refundAmount": ctx["refundAmount"],
                     "lastStatus": "FULL REFUNDED",
                     "warnings": ctx["warnings"],
@@ -331,6 +344,7 @@ class KlikApiClient:
                 "salesOrderNo": ctx["salesOrderNo"],
                 "orderId": ctx["orderId"],
                 "transactionCode": ctx["transactionCode"],
+                "vaNumber": ctx["vaNumber"],
                 "refundAmount": ctx["refundAmount"],
                 "lastStatus": final_status,
                 "warnings": ctx["warnings"],
@@ -354,6 +368,7 @@ class KlikApiClient:
                 "salesOrderNo": ctx["salesOrderNo"],
                 "orderId": ctx["orderId"],
                 "transactionCode": ctx["transactionCode"],
+                "vaNumber": ctx["vaNumber"],
                 "refundAmount": ctx["refundAmount"],
                 "lastStatus": f"ERROR: {err_msg}",
                 "warnings": ctx["warnings"],
@@ -501,37 +516,71 @@ class KlikApiClient:
             if not ctx["physicalStoreCode"]:
                 ctx["physicalStoreCode"] = stores[0]
 
-    def _inject_dummy_stock_xpress(
-        self, ctx: Dict[str, Any], token: str, transactions: List[Dict[str, Any]]
+    def _validate_real_stock(
+        self,
+        ctx: Dict[str, Any],
+        transactions: List[Dict[str, Any]],
+        cart_detail: Dict[str, Any],
+        check_all_items: bool = False,
     ) -> None:
-        self._get_cart_detail(ctx, token, "5A. Get Cart Detail (Pre-Stock)")
-        target_store = ctx["store0"] or ctx["physicalStoreCode"]
-        if not target_store:
-            ctx["warnings"].append("Inject Dummy Stock dilewati karena store_0 kosong.")
-            return
-
-        seen = []
+        """Memastikan seluruh PLU yang dibeli tersedia dengan stok real >= Qty Beli di toko."""
+        expected_by_plu: Dict[str, int] = {}
         for it in transactions:
+            pkt = str(it.get("packet") or "")
+            qty_beli = int(float(it.get("qtyBeli") or 0))
+            if qty_beli <= 0:
+                continue
+            if not check_all_items and not (self._pkt_is_non_paket(pkt) or self._pkt_is_bundling(pkt)):
+                continue
             plu = str(it.get("plu") or "").strip()
-            if plu and plu not in seen:
-                seen.append(plu)
+            if plu:
+                expected_by_plu[plu] = expected_by_plu.get(plu, 0) + qty_beli
 
-        dummy_qty = str(ctx["generalCfg"].get("DUMMY_STOCK_QTY") or "100")
-        for plu in seen:
-            body = {
-                "plu": plu,
-                "stock": dummy_qty,
-                "storeCode": str(target_store),
-                "active": "true",
-            }
-            resp = self._post_json(
-                ctx,
-                f"5B. Inject Dummy Stock ({plu})",
-                f"{ctx['baseUrl']}/store-integration/api/internal/store/dummy-stock",
-                body,
+        cart_products = (cart_detail or {}).get("products") or []
+        cart_by_plu: Dict[str, Dict[str, Any]] = {}
+        for p in cart_products:
+            plu = str(p.get("plu") or "").strip()
+            if not plu:
+                continue
+            rec = cart_by_plu.setdefault(plu, {"qty": 0, "stock": None, "isAvailable": True, "name": p.get("productName") or ""})
+            rec["qty"] += int(float(p.get("qty") or 0))
+            if p.get("stock") is not None:
+                rec["stock"] = int(float(p.get("stock")))
+            if p.get("isAvailable") is False:
+                rec["isAvailable"] = False
+
+        shortages: List[str] = []
+        # Saat check_all_items=True, hanya wajibkan base/bundling (karena promo PHG/TMH yg tidak eligible hanya jadi warning),
+        # namun tetap cek apakah ada produk di cart yang isAvailable == False atau stock < qty di cart
+        if not check_all_items:
+            for plu, req_qty in expected_by_plu.items():
+                c_info = cart_by_plu.get(plu)
+                if not c_info:
+                    shortages.append(f"PLU {plu} (Diminta: {req_qty}, Masuk Cart: 0 / Tidak tersedia di toko)")
+                elif (
+                    c_info["isAvailable"] is False
+                    or c_info["qty"] < req_qty
+                    or (c_info["stock"] is not None and c_info["stock"] < req_qty)
+                ):
+                    stk_lbl = c_info["stock"] if c_info["stock"] is not None else "N/A"
+                    shortages.append(
+                        f"PLU {plu} (Diminta: {req_qty}, Masuk Cart: {c_info['qty']}, Stok Real Toko: {stk_lbl})"
+                    )
+        else:
+            for plu, c_info in cart_by_plu.items():
+                if c_info["isAvailable"] is False or (
+                    c_info["stock"] is not None and c_info["stock"] < c_info["qty"]
+                ):
+                    stk_lbl = c_info["stock"] if c_info["stock"] is not None else "N/A"
+                    shortages.append(
+                        f"PLU {plu} (Qty Cart: {c_info['qty']}, Stok Real Toko: {stk_lbl}, Available: {c_info['isAvailable']})"
+                    )
+
+        if shortages:
+            raise KlikApiError(
+                "Validasi Stok Real",
+                "Stok real toko tidak mencukupi / produk habis: " + "; ".join(shortages),
             )
-            if resp["code"] >= 400:
-                ctx["warnings"].append(f"Dummy stock PLU {plu} gagal (HTTP {resp['code']}).")
 
     def _build_location_fields(self, ctx: Dict[str, Any]) -> Dict[str, Any]:
         fields: Dict[str, Any] = {
@@ -845,10 +894,24 @@ class KlikApiClient:
                 "10. Get Payment Center Page", f"HTTP {page_resp['code']}: {page_resp['text'][:200]}"
             )
 
-        submit_url = f"{checkout_res['pcBaseUrl']}/Payments/SubmitPayment?SCTPCID={urllib.parse.quote(checkout_res['sctpcid'])}"
         g = ctx["generalCfg"]
+        is_mandiri = "mandiri" in ctx["paymentMethod"].lower() or "vtbmri" in ctx["paymentMethod"].lower()
+        va_prefix = str(g.get("MANDIRI_VA_PREFIX") or "70001").strip()
+
+        if is_mandiri:
+            pay_code = g.get("MANDIRI_PAYMENT_TYPE_CODE") or "VTBMRI"
+            pay_name = g.get("MANDIRI_PAYMENT_TYPE_NAME") or "Mandiri VA"
+            ctx["vaNumber"] = f"{va_prefix}{ctx['phoneNumber']}"
+            submit_step_label = "11A. Submit Payment (Generate VA Mandiri)"
+        else:
+            pay_code = g.get("PAYMENT_TYPE_CODE") or "RKPON"
+            pay_name = g.get("PAYMENT_TYPE_NAME") or "CIMB Niaga Rekening Ponsel (Octo Pay)"
+            ctx["vaNumber"] = "-"
+            submit_step_label = "11. Submit Payment (OctoPay Lunas)"
+
+        submit_url = f"{checkout_res['pcBaseUrl']}/Payments/SubmitPayment?SCTPCID={urllib.parse.quote(checkout_res['sctpcid'])}"
         submit_body = {
-            "PaymentTypeCode": g.get("PAYMENT_TYPE_CODE") or "RKPON",
+            "PaymentTypeCode": pay_code,
             "TotalAmount": str(ctx["totalHarga"]),
             "Token": "",
             "IsCoupon": "0",
@@ -856,7 +919,7 @@ class KlikApiClient:
             "WalletAmmount": "0",
             "WalletPassword": "",
             "IsVA": False,
-            "PaymentTypeName": g.get("PAYMENT_TYPE_NAME") or "CIMB Niaga Rekening Ponsel (Octo Pay)",
+            "PaymentTypeName": pay_name,
             "IsFlashSale": "False",
             "emailCustomer": g.get("PAYMENT_EMAIL") or "m.andreansyahtesting@gmail.com",
             "CashTag": "",
@@ -872,7 +935,7 @@ class KlikApiClient:
         }
         submit_resp = self._fetch_raw(
             ctx,
-            "11. Submit Payment (Lunas)",
+            submit_step_label,
             "POST",
             submit_url,
             json.dumps(submit_body, separators=(",", ":"), ensure_ascii=False),
@@ -884,9 +947,157 @@ class KlikApiClient:
             sj.get("ResponseMessage") and str(sj.get("ResponseMessage")).lower() != "success"
         ):
             raise KlikApiError(
-                "11. Submit Payment (Lunas)",
+                submit_step_label,
                 f"HTTP {submit_resp['code']}: {sj.get('ResponseMessage') or submit_resp['text'][:250]}",
             )
+
+        if not is_mandiri:
+            return
+
+        # Jika response SubmitPayment mengembalikan nomor VA eksplisit, gunakan; jika tidak tetap '70001' + phoneNumber
+        for k in ("VANumber", "vaNumber", "PaymentCode", "paymentCode"):
+            val = sj.get(k) or ((sj.get("Data") or sj.get("data") or {}) if isinstance(sj.get("Data") or sj.get("data"), dict) else {}).get(k)
+            if val and str(val).strip().isdigit():
+                ctx["vaNumber"] = str(val).strip()
+                break
+
+        mandiri_base = str(
+            g.get("MANDIRI_BASE_URL") or "https://payment-beta-uat.klikindomaret.net"
+        ).rstrip("/")
+
+        if ctx["delaySec"] > 0:
+            time.sleep(ctx["delaySec"])
+
+        # Step 11B: Mandiri VA Inquiry
+        inq_dt = datetime.datetime.now().strftime("%m%d%H%M%S")
+        inquiry_body = {
+            "InquiryRequest": {
+                "language": "00",
+                "trxDateTime": inq_dt,
+                "transmissionDateTime": inq_dt,
+                "companyCode": va_prefix,
+                "channelID": "11",
+                "billKey1": ctx["vaNumber"],
+                "billKey2": str(ctx["totalHarga"]),
+                "billKey3": "",
+                "reference1": "BEIIIDJA",
+                "reference2": "",
+                "reference3": "",
+            }
+        }
+        inq_resp = self._post_json(
+            ctx,
+            f"11B. Mandiri VA Inquiry ({ctx['vaNumber']})",
+            f"{mandiri_base}/payment-center-mandiri/api/Mandiri/Inquiry",
+            inquiry_body,
+        )
+        self._assert_mandiri_ok("11B. Mandiri VA Inquiry", inq_resp)
+
+        resolved_amount = self._extract_mandiri_bill_amount(inq_resp["json"], str(ctx["totalHarga"]))
+
+        if ctx["delaySec"] > 0:
+            time.sleep(ctx["delaySec"])
+
+        # Step 11C: Mandiri VA Payment (Lunas)
+        pay_dt = datetime.datetime.now().strftime("%m%d%H%M%S")
+        rand_trx_id = str(random.randint(100000000, 999999999))
+        rand_ref1 = str(random.randint(1, 9)) + "".join(random.choices("0123456789", k=29))
+        payment_body = {
+            "paymentRequest": {
+                "language": "01",
+                "trxDateTime": pay_dt,
+                "transmissionDateTime": pay_dt,
+                "companyCode": va_prefix,
+                "channelID": "11",
+                "billKey1": ctx["vaNumber"],
+                "billKey2": "1234567890",
+                "billKey3": "",
+                "paidBills": {
+                    "string": ["01"]
+                },
+                "paymentAmount": str(resolved_amount),
+                "currency": "360",
+                "transactionID": rand_trx_id,
+                "reference1": rand_ref1,
+                "reference2": "582ac67e4db5363c1df98e83b7d2cde9",
+                "reference3": "",
+            }
+        }
+        pay_resp = self._post_json(
+            ctx,
+            f"11C. Mandiri VA Payments ({ctx['vaNumber']})",
+            f"{mandiri_base}/payment-center-mandiri/api/Mandiri/Payments",
+            payment_body,
+        )
+        self._assert_mandiri_ok("11C. Mandiri VA Payments", pay_resp)
+
+    @staticmethod
+    def _extract_mandiri_bill_amount(inq_json: Any, fallback_amount: str) -> str:
+        """Mengambil nominal tagihan aktual (termasuk biaya admin VA jika ada) dari response Mandiri Inquiry."""
+        if not isinstance(inq_json, dict):
+            return fallback_amount
+
+        def _clean_amt(raw_val: Any) -> Optional[str]:
+            if raw_val is None:
+                return None
+            s = str(raw_val).strip()
+            if not s:
+                return None
+            # Jika dikembalikan dalam format '50000.00', ambil bagian bulat Rupiah-nya
+            if re.match(r"^\d+\.0+$", s):
+                s = s.split(".")[0]
+            if s.isdigit() and int(s) > 0:
+                return str(int(s))
+            return None
+
+        # Telusuri struktur umum InquiryResponse Mandiri H2H
+        containers = [
+            inq_json,
+            inq_json.get("InquiryResponse"),
+            inq_json.get("inquiryResponse"),
+            inq_json.get("data"),
+        ]
+        for c in containers:
+            if not isinstance(c, dict):
+                continue
+            for key in ("billAmount", "BillAmount", "totalAmount", "TotalAmount", "amount", "Amount"):
+                cleaned = _clean_amt(c.get(key))
+                if cleaned:
+                    return cleaned
+            bill_details = c.get("billDetails") or c.get("BillDetails")
+            if isinstance(bill_details, dict):
+                bd_list = bill_details.get("BillDetail") or bill_details.get("billDetail") or []
+                if isinstance(bd_list, dict):
+                    bd_list = [bd_list]
+                if isinstance(bd_list, list):
+                    for bd in bd_list:
+                        if isinstance(bd, dict):
+                            cleaned = _clean_amt(bd.get("billAmount") or bd.get("BillAmount"))
+                            if cleaned:
+                                return cleaned
+        return fallback_amount
+
+    @staticmethod
+    def _assert_mandiri_ok(step_name: str, resp: Dict[str, Any]) -> None:
+        if resp["code"] >= 400:
+            raise KlikApiError(step_name, f"HTTP {resp['code']}: {resp['text'][:300]}")
+        j = resp["json"]
+        if isinstance(j, dict):
+            root = (
+                j.get("InquiryResponse")
+                or j.get("inquiryResponse")
+                or j.get("paymentResponse")
+                or j.get("PaymentResponse")
+                or j
+            )
+            if isinstance(root, dict):
+                st = root.get("status") or root.get("Status")
+                if isinstance(st, dict):
+                    is_err = st.get("isError")
+                    err_code = st.get("errorCode")
+                    desc = st.get("statusDescription") or st.get("errorMessage") or ""
+                    if is_err is True or (err_code is not None and str(err_code) not in ("00", "0", "")):
+                        raise KlikApiError(step_name, f"Mandiri Error ({err_code}): {desc or resp['text'][:250]}")
 
     def _fetch_latest_order(self, ctx: Dict[str, Any], token: str) -> Dict[str, str]:
         until_date = ctx["slotDate"] or datetime.date.today().strftime("%Y-%m-%d")
@@ -1247,6 +1458,12 @@ class KlikApiClient:
         hit_no = self.hit_counter
         sess = self.pc_session if use_pc_session else self.mobile_session
 
+        if self.progress_callback:
+            try:
+                self.progress_callback(hit_no, step_name, str(ctx.get("salesOrderNo") or ""))
+            except Exception:
+                pass
+
         print(f"\n{Colors.DIM}{'─' * 76}{Colors.RESET}")
         print(f"{Colors.BOLD}[Hit #{hit_no}] {step_name}{Colors.RESET}")
         print(f"  {Colors.CYAN}→ {method.upper()} {url}{Colors.RESET}")
@@ -1342,7 +1559,23 @@ class KlikApiClient:
         is_error = code < 200 or code >= 400
         parts: List[str] = []
         if isinstance(parsed_json, dict):
-            if "status" in parsed_json:
+            # Cek struktur Mandiri H2H (InquiryResponse / paymentResponse -> status: {isError, errorCode, statusDescription})
+            m_root = (
+                parsed_json.get("InquiryResponse")
+                or parsed_json.get("inquiryResponse")
+                or parsed_json.get("paymentResponse")
+                or parsed_json.get("PaymentResponse")
+            )
+            if isinstance(m_root, dict) and isinstance(m_root.get("status"), dict):
+                mst = m_root["status"]
+                ec = mst.get("errorCode", "")
+                ed = mst.get("statusDescription", "")
+                parts.append(f"errorCode={ec}")
+                if ed:
+                    parts.append(f'desc="{ed}"')
+                if mst.get("isError") is True or (ec is not None and str(ec) not in ("00", "0", "")):
+                    is_error = True
+            elif "status" in parsed_json and not isinstance(parsed_json["status"], dict):
                 parts.append(f"status={parsed_json['status']}")
                 if str(parsed_json["status"]) != "00":
                     is_error = True

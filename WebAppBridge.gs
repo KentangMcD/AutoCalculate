@@ -64,7 +64,8 @@ function doGet(e) {
           phoneNumber: loaded.apiInput.phoneNumber,
           password: loaded.apiInput.password,
           service: loaded.apiInput.service,
-          environment: loaded.apiInput.environment
+          environment: loaded.apiInput.environment,
+          paymentMethod: loaded.apiInput.paymentMethod || 'OctoPay'
         },
         transactions: loaded.transactions.map(t => ({
           id: t.id,
@@ -126,6 +127,9 @@ function doPost(e) {
       }
       if (cells.transactionCode && body.transactionCode !== undefined && body.transactionCode !== '') {
         targetSheet.getRange(cells.transactionCode.row, cells.transactionCode.col).setValue(body.transactionCode);
+      }
+      if (cells.vaNumber && body.vaNumber !== undefined && body.vaNumber !== '') {
+        targetSheet.getRange(cells.vaNumber.row, cells.vaNumber.col).setValue(body.vaNumber);
       }
       if (cells.refundAmount && body.refundAmount !== undefined && body.refundAmount !== '') {
         targetSheet.getRange(cells.refundAmount.row, cells.refundAmount.col).setValue(body.refundAmount);

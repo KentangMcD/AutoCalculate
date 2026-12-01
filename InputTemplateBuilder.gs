@@ -159,7 +159,8 @@ class InputTemplateBuilder {
       ["Phone Number", ""],
       ["Password", ""],
       ["Service", "Xpress"],
-      ["Environment", "https://api-klik-dev.klikindomaret.net"]
+      ["Environment", "https://api-klik-dev.klikindomaret.net"],
+      ["Payment Method", "OctoPay"]
     ];
     sheet.getRange(txStartRow + 3, apiCol, apiInputRows.length, 2).setValues(apiInputRows);
     // Format teks polos agar angka 0 di depan Phone Number & karakter Password tidak berubah
@@ -170,8 +171,9 @@ class InputTemplateBuilder {
       "https://api-klik-uat.klikindomaret.net",
       "https://api-klik-regresi.klikindomaret.net"
     ]);
+    this.applyDropdown(sheet.getRange(txStartRow + 7, apiCol + 1, 1, 1), ["OctoPay", "VA Mandiri"]);
 
-    const apiOutTitleRow = txStartRow + 8;
+    const apiOutTitleRow = txStartRow + 9;
     sheet.getRange(apiOutTitleRow, apiCol).setValue("API EXECUTION RESULT").setFontWeight("bold").setFontSize(11);
     sheet.getRange(apiOutTitleRow + 1, apiCol, 1, 2)
       .setValues([["Output", "Value"]])
@@ -183,6 +185,7 @@ class InputTemplateBuilder {
       ["Sales Order No", ""],
       ["Order ID", ""],
       ["Transaction Code", ""],
+      ["VA Number", ""],
       ["Refund Amount", ""],
       ["Last Status", ""],
       ["Last Updated", ""]
@@ -310,13 +313,16 @@ class InputTemplateBuilder {
 
     const cfgRows = [
       // GENERAL
+      ["GENERAL", "WORKER_QUEUE_URL", "", "Opsional: URL Cloudflare Worker (*.workers.dev) agar tombol menu dieksekusi berurutan via Server Ubuntu AWS"],
       ["GENERAL", "DEVICE_ID", "WA175576336667864389", "Device ID untuk Customer Login"],
       ["GENERAL", "FCM_ID", "a731e1c748dd74d0bb5ef95d9bffb56205c4694e", "FCM token untuk Customer Login (opsional)"],
       ["GENERAL", "APPS_HEADER_JSON", '{"app_version":"2609100","device_class":"Phone","device_family":"samsung SMA546E","device_id":"b77d41ac251ab131","os_name":"Android VANILLA_ICE_CREAM","os_version":"Android 15"}', "Header apps (JSON device metadata sesuai curl Android)"],
-      ["GENERAL", "AUTO_INJECT_DUMMY_STOCK", "Y", "Y = Otomatis inject dummy stock ke store_0 (Xpress) sebelum Add to Cart"],
-      ["GENERAL", "DUMMY_STOCK_QTY", "100", "Jumlah stok dummy yang di-inject per PLU saat AUTO_INJECT_DUMMY_STOCK = Y"],
-      ["GENERAL", "PAYMENT_TYPE_CODE", "RKPON", "PaymentTypeCode untuk SubmitPayment Payment Center (contoh: RKPON)"],
-      ["GENERAL", "PAYMENT_TYPE_NAME", "CIMB Niaga Rekening Ponsel (Octo Pay)", "PaymentTypeName untuk SubmitPayment Payment Center"],
+      ["GENERAL", "PAYMENT_TYPE_CODE", "RKPON", "PaymentTypeCode saat memilih OctoPay (default: RKPON)"],
+      ["GENERAL", "PAYMENT_TYPE_NAME", "CIMB Niaga Rekening Ponsel (Octo Pay)", "PaymentTypeName saat memilih OctoPay"],
+      ["GENERAL", "MANDIRI_PAYMENT_TYPE_CODE", "VTBMRI", "PaymentTypeCode saat memilih VA Mandiri (default: VTBMRI)"],
+      ["GENERAL", "MANDIRI_PAYMENT_TYPE_NAME", "Mandiri VA", "PaymentTypeName saat memilih VA Mandiri"],
+      ["GENERAL", "MANDIRI_VA_PREFIX", "70001", "Company Code / Prefix Nomor VA Mandiri ('70001' + Nomor HP)"],
+      ["GENERAL", "MANDIRI_BASE_URL", "https://payment-beta-uat.klikindomaret.net", "Base URL endpoint /payment-center-mandiri/api/Mandiri/Inquiry & Payments"],
       ["GENERAL", "PAYMENT_EMAIL", "m.andreansyahtesting@gmail.com", "emailCustomer untuk SubmitPayment Payment Center"],
       ["GENERAL", "PAYMENT_SOURCE", "MobileSite-Ios", "Source untuk SubmitPayment Payment Center"],
       ["GENERAL", "REFUND_REASON", "Expired Product", "RefundReason saat Edit Order / Available Qty"],

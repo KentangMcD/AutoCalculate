@@ -109,6 +109,7 @@ class SheetBridgeClient:
             "salesOrderNo": result.get("salesOrderNo", ""),
             "orderId": result.get("orderId", ""),
             "transactionCode": result.get("transactionCode", ""),
+            "vaNumber": result.get("vaNumber", ""),
             "refundAmount": result.get("refundAmount", ""),
             "lastStatus": result.get("lastStatus", ""),
             "logs": result.get("logs", []),
@@ -195,6 +196,7 @@ def print_input_preview(loaded: Dict[str, Any]) -> None:
     print(f"\n{Colors.BOLD}📋 Ringkasan Data '{loaded.get('inputSheetName')}':{Colors.RESET}")
     print(f"   Service     : {Colors.BOLD}{api_in.get('service')}{Colors.RESET}")
     print(f"   Environment : {Colors.CYAN}{api_in.get('environment')}{Colors.RESET}")
+    print(f"   Payment     : {Colors.BOLD}{api_in.get('paymentMethod') or 'OctoPay'}{Colors.RESET}")
     print(f"   Phone       : {api_in.get('phoneNumber')}")
     print(f"   Item Baris  : {len(txs)} baris (Total Qty Beli: {total_beli} | Total Qty Aktual: {total_aktual})")
 
@@ -206,6 +208,11 @@ def main() -> int:
     parser.add_argument("--reset-url", action="store_true", help="Input ulang URL Web App & BRIDGE_TOKEN")
     parser.add_argument("--sheet", help="Nama tab Input (contoh: 'Input - 1')")
     parser.add_argument("--mode", choices=["refund", "so"], help="refund = Create SO & Refund, so = Create SO saja")
+    parser.add_argument(
+        "--payment",
+        choices=["octopay", "vamandiri"],
+        help="Override Payment Method dari CLI (octopay atau vamandiri)",
+    )
     parser.add_argument("--step", action="store_true", help="Pause konfirmasi Enter di setiap endpoint")
     args = parser.parse_args()
 
@@ -222,6 +229,10 @@ def main() -> int:
 
         print(f"{Colors.DIM}Memuat data transaksi dari tab '{selected_sheet}'...{Colors.RESET}")
         loaded = bridge.load_input(selected_sheet)
+        if args.payment:
+            loaded.setdefault("apiInput", {})["paymentMethod"] = (
+                "VA Mandiri" if args.payment == "vamandiri" else "OctoPay"
+            )
         print_input_preview(loaded)
 
         if args.mode:
@@ -252,6 +263,8 @@ def main() -> int:
             print(f"   Sales Order No   : {Colors.BOLD}{result.get('salesOrderNo') or '-'}{Colors.RESET}")
             print(f"   Order ID         : {result.get('orderId') or '-'}")
             print(f"   Transaction Code : {result.get('transactionCode') or '-'}")
+            if result.get("vaNumber") and result.get("vaNumber") != "-":
+                print(f"   VA Number        : {Colors.BOLD}{result.get('vaNumber')}{Colors.RESET}")
             if result.get("refundAmount") != "":
                 print(f"   Refund Amount    : {Colors.BOLD}{result.get('refundAmount')}{Colors.RESET}")
             print(f"   Last Status      : {Colors.GREEN}{result.get('lastStatus')}{Colors.RESET}")

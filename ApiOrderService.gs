@@ -72,6 +72,8 @@ class ApiOrderService {
       salesOrderNo: '',
       orderId: '',
       transactionCode: '',
+      vaNumber: '-',
+      paymentMethod: apiInput.paymentMethod || 'OctoPay',
       refundAmount: '',
       phoneNumber: String(apiInput.phoneNumber || ''),
       deviceId: generalCfg.DEVICE_ID || "WA175576336667864389",
@@ -101,27 +103,25 @@ class ApiOrderService {
       // 3. Delete Cart (bersihkan cart lama)
       this.deleteCart(ctx, token);
 
-      // 4. Search Store & 5. Optional Inject Dummy Stock (Xpress)
+      // 4. Search Store (Xpress — tanpa Inject Dummy Stock, menggunakan stok real toko)
       if (ctx.isXpress) {
         this.searchStoreXpress(ctx, token);
-        const autoDummyStock = String(generalCfg.AUTO_INJECT_DUMMY_STOCK || 'Y').toUpperCase() !== 'N';
-        if (autoDummyStock) {
-          this.injectDummyStockXpress(ctx, token, transactions);
-        }
       }
 
-      // 6. Add to Cart (Base/Bundling) + Optional Promo Items (PHG, Fair Hadiah/TMH, DAB)
+      // 5. Add to Cart (Base/Bundling) + Validasi Stok Real + Optional Promo Items (PHG, Fair Hadiah/TMH, DAB)
       const atcData = this.addBaseItemsToCart(ctx, token, transactions);
       if (atcData.cartId) ctx.cartId = atcData.cartId;
       if (atcData.selectedStore && atcData.selectedStore.physicalStoreCode) {
         ctx.physicalStoreCode = atcData.selectedStore.physicalStoreCode;
       }
 
-      let cartDetail = this.getCartDetail(ctx, token, "7A. Get Cart Detail (Pre-Promo)");
+      let cartDetail = this.getCartDetail(ctx, token, "6A. Get Cart Detail (Cek Stok Real)");
+      this.validateRealStock(ctx, transactions, cartDetail, false);
       this.applyPromoItemsToCart(ctx, token, transactions, promoRules, cartDetail);
 
       // 7. Get Cart Detail final -> map products_detail & totalHarga
       cartDetail = this.getCartDetail(ctx, token, "7. Get Cart Detail");
+      this.validateRealStock(ctx, transactions, cartDetail, true);
       const mappedProducts = this._mapCartProductsForCheckout(cartDetail, ctx.storeCode);
       const cartTotalAmount = Number(cartDetail.totalAmount || 0);
       const priceDelivery = cartDetail.shippingFee !== undefined && cartDetail.shippingFee !== null && Number(cartDetail.shippingFee) > 0
@@ -160,6 +160,7 @@ class ApiOrderService {
           salesOrderNo: ctx.salesOrderNo,
           orderId: ctx.orderId,
           transactionCode: ctx.transactionCode,
+          vaNumber: ctx.vaNumber,
           refundAmount: ctx.refundAmount,
           lastStatus: paidStatus,
           warnings: ctx.warnings
@@ -183,6 +184,7 @@ class ApiOrderService {
           salesOrderNo: ctx.salesOrderNo,
           orderId: ctx.orderId,
           transactionCode: ctx.transactionCode,
+          vaNumber: ctx.vaNumber,
           refundAmount: ctx.refundAmount,
           lastStatus: "FULL REFUNDED",
           warnings: ctx.warnings
@@ -194,7 +196,7 @@ class ApiOrderService {
       let finalStatus = this.updateStatusUntilDelivered(ctx, apiConfig);
 
       // 16. Complete Order (opsional, default Y sesuai Postman Step 16)
-      const autoComplete = String(generalCfg.AUTO_COMPLETE_ORDER || 'Y').toUpperCase() !== 'N';
+      const autoComplete = String(generalCfg.AUTO_COMPLETE_ORDER || 'Y').upper ? String(generalCfg.AUTO_COMPLETE_ORDER || 'Y').toUpperCase() !== 'N' : String(generalCfg.AUTO_COMPLETE_ORDER || 'Y').toUpperCase() !== 'N';
       if (autoComplete && ctx.orderId) {
         if (delayMs > 0) this._sleep(delayMs);
         this.completeOrder(ctx, token);
@@ -212,6 +214,7 @@ class ApiOrderService {
         salesOrderNo: ctx.salesOrderNo,
         orderId: ctx.orderId,
         transactionCode: ctx.transactionCode,
+        vaNumber: ctx.vaNumber,
         refundAmount: ctx.refundAmount,
         lastStatus: finalStatus,
         warnings: ctx.warnings
@@ -445,30 +448,54 @@ class ApiOrderService {
     }
   }
 
-  injectDummyStockXpress(ctx, token, transactions) {
-    // Sesuai Postman Step 5: panggil Get Cart Detail lalu inject dummy-stock per PLU unik ke store_0
-    this.getCartDetail(ctx, token, "5A. Get Cart Detail (Pre-Stock)");
-
-    const targetStore = ctx.store0 || ctx.physicalStoreCode;
-    if (!targetStore) {
-      ctx.warnings.push("Inject Dummy Stock dilewati karena store_0 dari Search Store kosong.");
-      return;
+  validateRealStock(ctx, transactions, cartDetail, checkAllItems = false) {
+    ctx.currentStep = "Validasi Stok Real";
+    const expectedByPlu = new Map();
+    for (const item of transactions) {
+      const qtyBeli = Number(item.qtyBeli) || 0;
+      if (qtyBeli <= 0) continue;
+      if (!checkAllItems && !(item.isNonPaket() || item.isBundling())) continue;
+      if (item.plu) {
+        expectedByPlu.set(item.plu, (expectedByPlu.get(item.plu) || 0) + qtyBeli);
+      }
     }
 
-    const uniquePlus = Array.from(new Set(transactions.map(it => it.plu).filter(Boolean)));
-    const dummyQty = String(ctx.generalCfg.DUMMY_STOCK_QTY || "100");
-
-    for (const plu of uniquePlus) {
-      const body = {
-        plu: String(plu),
-        stock: dummyQty,
-        storeCode: String(targetStore),
-        active: "true"
-      };
-      const resp = this._postJson(ctx, `5B. Inject Dummy Stock (${plu})`, `${ctx.baseUrl}/store-integration/api/internal/store/dummy-stock`, body);
-      if (resp.code >= 400) {
-        ctx.warnings.push(`Inject Dummy Stock PLU ${plu} gagal (HTTP ${resp.code}): ${resp.text.slice(0, 150)}`);
+    const cartProducts = (cartDetail && cartDetail.products) || [];
+    const cartByPlu = new Map();
+    for (const p of cartProducts) {
+      const plu = String(p.plu || '').trim();
+      if (!plu) continue;
+      if (!cartByPlu.has(plu)) {
+        cartByPlu.set(plu, { qty: 0, stock: null, isAvailable: true });
       }
+      const rec = cartByPlu.get(plu);
+      rec.qty += Number(p.qty || 0);
+      if (p.stock !== undefined && p.stock !== null) rec.stock = Number(p.stock);
+      if (p.isAvailable === false) rec.isAvailable = false;
+    }
+
+    const shortages = [];
+    if (!checkAllItems) {
+      for (const [plu, reqQty] of expectedByPlu.entries()) {
+        const cInfo = cartByPlu.get(plu);
+        if (!cInfo) {
+          shortages.push(`PLU ${plu} (Diminta: ${reqQty}, Masuk Cart: 0 / Tidak tersedia di toko)`);
+        } else if (cInfo.isAvailable === false || cInfo.qty < reqQty || (cInfo.stock !== null && cInfo.stock < reqQty)) {
+          const stkLbl = cInfo.stock !== null ? cInfo.stock : 'N/A';
+          shortages.push(`PLU ${plu} (Diminta: ${reqQty}, Masuk Cart: ${cInfo.qty}, Stok Real Toko: ${stkLbl})`);
+        }
+      }
+    } else {
+      for (const [plu, cInfo] of cartByPlu.entries()) {
+        if (cInfo.isAvailable === false || (cInfo.stock !== null && cInfo.stock < cInfo.qty)) {
+          const stkLbl = cInfo.stock !== null ? cInfo.stock : 'N/A';
+          shortages.push(`PLU ${plu} (Qty Cart: ${cInfo.qty}, Stok Real Toko: ${stkLbl}, Available: ${cInfo.isAvailable})`);
+        }
+      }
+    }
+
+    if (shortages.length > 0) {
+      throw new Error(`Stok real toko tidak mencukupi / produk habis: ${shortages.join('; ')}`);
     }
   }
 
@@ -747,10 +774,27 @@ class ApiOrderService {
       throw new Error(`Get Payment Center Page gagal (HTTP ${pageResp.code}): ${pageResp.text.slice(0, 200)}`);
     }
 
-    // Step 11: POST Submit Payment (Lunas)
+    const pmLower = String(ctx.paymentMethod || 'OctoPay').toLowerCase();
+    const isMandiri = pmLower.includes('mandiri') || pmLower.includes('vtbmri');
+    const vaPrefix = String(ctx.generalCfg.MANDIRI_VA_PREFIX || '70001').trim();
+
+    let payCode, payName, submitLabel;
+    if (isMandiri) {
+      payCode = ctx.generalCfg.MANDIRI_PAYMENT_TYPE_CODE || "VTBMRI";
+      payName = ctx.generalCfg.MANDIRI_PAYMENT_TYPE_NAME || "Mandiri VA";
+      ctx.vaNumber = `${vaPrefix}${ctx.phoneNumber}`;
+      submitLabel = "11A. Submit Payment (Generate VA Mandiri)";
+    } else {
+      payCode = ctx.generalCfg.PAYMENT_TYPE_CODE || "RKPON";
+      payName = ctx.generalCfg.PAYMENT_TYPE_NAME || "CIMB Niaga Rekening Ponsel (Octo Pay)";
+      ctx.vaNumber = "-";
+      submitLabel = "11. Submit Payment (OctoPay Lunas)";
+    }
+
+    // Step 11 / 11A: POST Submit Payment
     const submitUrl = `${checkoutRes.pcBaseUrl}/Payments/SubmitPayment?SCTPCID=${encodeURIComponent(checkoutRes.sctpcid)}`;
     const submitBody = {
-      PaymentTypeCode: ctx.generalCfg.PAYMENT_TYPE_CODE || "RKPON",
+      PaymentTypeCode: payCode,
       TotalAmount: String(ctx.totalHarga),
       Token: "",
       IsCoupon: "0",
@@ -758,7 +802,7 @@ class ApiOrderService {
       WalletAmmount: "0",
       WalletPassword: "",
       IsVA: false,
-      PaymentTypeName: ctx.generalCfg.PAYMENT_TYPE_NAME || "CIMB Niaga Rekening Ponsel (Octo Pay)",
+      PaymentTypeName: payName,
       IsFlashSale: "False",
       emailCustomer: ctx.generalCfg.PAYMENT_EMAIL || "m.andreansyahtesting@gmail.com",
       CashTag: "",
@@ -778,10 +822,125 @@ class ApiOrderService {
       headers["Cookie"] = pageResp.cookieHeader;
     }
 
-    const submitResp = this._fetchRaw(ctx, "11. Submit Payment (Lunas)", "post", submitUrl, JSON.stringify(submitBody), headers, true);
+    const submitResp = this._fetchRaw(ctx, submitLabel, "post", submitUrl, JSON.stringify(submitBody), headers, true);
     const submitJson = submitResp.json || {};
     if (submitResp.code >= 400 || (submitJson.ResponseMessage && String(submitJson.ResponseMessage).toLowerCase() !== 'success')) {
-      throw new Error(`Submit Payment gagal (HTTP ${submitResp.code}): ${submitJson.ResponseMessage || submitResp.text.slice(0, 300)}`);
+      throw new Error(`${submitLabel} gagal (HTTP ${submitResp.code}): ${submitJson.ResponseMessage || submitResp.text.slice(0, 300)}`);
+    }
+
+    if (!isMandiri) return;
+
+    // Jika response SubmitPayment mengembalikan nomor VA eksplisit, gunakan; jika tidak tetap '70001' + phoneNumber
+    for (const k of ['VANumber', 'vaNumber', 'PaymentCode', 'paymentCode']) {
+      const nested = (submitJson.Data || submitJson.data || {});
+      const v = submitJson[k] || nested[k];
+      if (v && /^\d+$/.test(String(v).trim())) {
+        ctx.vaNumber = String(v).trim();
+        break;
+      }
+    }
+
+    const mandiriBase = String(ctx.generalCfg.MANDIRI_BASE_URL || "https://payment-beta-uat.klikindomaret.net").replace(/\/+$/, '');
+    if (ctx.delayMs > 0) this._sleep(ctx.delayMs);
+
+    // Step 11B: Mandiri VA Inquiry
+    const inqDt = this._formatDate(new Date(), "MMddHHmmss");
+    const inquiryBody = {
+      InquiryRequest: {
+        language: "00",
+        trxDateTime: inqDt,
+        transmissionDateTime: inqDt,
+        companyCode: vaPrefix,
+        channelID: "11",
+        billKey1: ctx.vaNumber,
+        billKey2: String(ctx.totalHarga),
+        billKey3: "",
+        reference1: "BEIIIDJA",
+        reference2: "",
+        reference3: ""
+      }
+    };
+    const inqResp = this._postJson(ctx, `11B. Mandiri VA Inquiry (${ctx.vaNumber})`, `${mandiriBase}/payment-center-mandiri/api/Mandiri/Inquiry`, inquiryBody);
+    this._assertMandiriOk("11B. Mandiri VA Inquiry", inqResp);
+
+    const resolvedAmount = this._extractMandiriBillAmount(inqResp.json, String(ctx.totalHarga));
+    if (ctx.delayMs > 0) this._sleep(ctx.delayMs);
+
+    // Step 11C: Mandiri VA Payments (Lunas)
+    const payDt = this._formatDate(new Date(), "MMddHHmmss");
+    const randTrxId = String(Math.floor(100000000 + Math.random() * 900000000));
+    let randRef1 = String(Math.floor(1 + Math.random() * 9));
+    for (let i = 0; i < 29; i++) randRef1 += String(Math.floor(Math.random() * 10));
+
+    const paymentBody = {
+      paymentRequest: {
+        language: "01",
+        trxDateTime: payDt,
+        transmissionDateTime: payDt,
+        companyCode: vaPrefix,
+        channelID: "11",
+        billKey1: ctx.vaNumber,
+        billKey2: "1234567890",
+        billKey3: "",
+        paidBills: {
+          string: ["01"]
+        },
+        paymentAmount: String(resolvedAmount),
+        currency: "360",
+        transactionID: randTrxId,
+        reference1: randRef1,
+        reference2: "582ac67e4db5363c1df98e83b7d2cde9",
+        reference3: ""
+      }
+    };
+    const payResp = this._postJson(ctx, `11C. Mandiri VA Payments (${ctx.vaNumber})`, `${mandiriBase}/payment-center-mandiri/api/Mandiri/Payments`, paymentBody);
+    this._assertMandiriOk("11C. Mandiri VA Payments", payResp);
+  }
+
+  _extractMandiriBillAmount(inqJson, fallbackAmount) {
+    if (!inqJson || typeof inqJson !== 'object') return fallbackAmount;
+    const cleanAmt = (raw) => {
+      if (raw === null || raw === undefined) return null;
+      let s = String(raw).trim();
+      if (/^\d+\.0+$/.test(s)) s = s.split('.')[0];
+      if (/^\d+$/.test(s) && parseInt(s, 10) > 0) return String(parseInt(s, 10));
+      return null;
+    };
+    const containers = [inqJson, inqJson.InquiryResponse, inqJson.inquiryResponse, inqJson.data];
+    for (const c of containers) {
+      if (!c || typeof c !== 'object') continue;
+      for (const k of ['billAmount', 'BillAmount', 'totalAmount', 'TotalAmount', 'amount', 'Amount']) {
+        const cleaned = cleanAmt(c[k]);
+        if (cleaned) return cleaned;
+      }
+      const bd = c.billDetails || c.BillDetails;
+      if (bd && typeof bd === 'object') {
+        let list = bd.BillDetail || bd.billDetail || [];
+        if (!Array.isArray(list)) list = [list];
+        for (const item of list) {
+          if (item && typeof item === 'object') {
+            const cleaned = cleanAmt(item.billAmount || item.BillAmount);
+            if (cleaned) return cleaned;
+          }
+        }
+      }
+    }
+    return fallbackAmount;
+  }
+
+  _assertMandiriOk(stepName, resp) {
+    if (resp.code >= 400) {
+      throw new Error(`${stepName} gagal (HTTP ${resp.code}): ${resp.text.slice(0, 300)}`);
+    }
+    const j = resp.json;
+    if (j && typeof j === 'object') {
+      const root = j.InquiryResponse || j.inquiryResponse || j.paymentResponse || j.PaymentResponse || j;
+      const st = root && (root.status || root.Status);
+      if (st && typeof st === 'object') {
+        if (st.isError === true || (st.errorCode !== undefined && !['00', '0', ''].includes(String(st.errorCode)))) {
+          throw new Error(`${stepName} Mandiri Error (${st.errorCode}): ${st.statusDescription || resp.text.slice(0, 250)}`);
+        }
+      }
     }
   }
 
@@ -1335,6 +1494,9 @@ class ApiOrderService {
     }
     if (cells.transactionCode && ctx.transactionCode) {
       sheet.getRange(cells.transactionCode.row, cells.transactionCode.col).setValue(ctx.transactionCode);
+    }
+    if (cells.vaNumber && ctx.vaNumber) {
+      sheet.getRange(cells.vaNumber.row, cells.vaNumber.col).setValue(ctx.vaNumber);
     }
     if (cells.refundAmount && ctx.refundAmount !== '') {
       sheet.getRange(cells.refundAmount.row, cells.refundAmount.col).setValue(ctx.refundAmount);
