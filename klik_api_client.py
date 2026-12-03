@@ -106,9 +106,32 @@ def sanitize_for_log(raw_text: Optional[str]) -> str:
     return pattern.sub(r'\1"***"', str(raw_text))
 
 
-def truncate_str(text: Optional[str], max_len: int = 40000) -> str:
+def truncate_str(text: Optional[str], max_len: int = 45000) -> str:
     s = str(text or "")
     return s[:max_len] + "...(truncated)" if len(s) > max_len else s
+
+
+def build_unfiltered_curl(
+    method: str,
+    url: str,
+    headers: Optional[Dict[str, str]],
+    cookie_str: str = "",
+    payload: Optional[str] = None,
+) -> str:
+    """Membangun perintah curl lengkap (tanpa filter/masking) untuk debugging ketika hit API error."""
+    def sh_quote(val: str) -> str:
+        return "'" + str(val).replace("'", "'\\''") + "'"
+
+    parts = [f"curl {sh_quote(url)}", f"-X {method.upper()}"]
+    hdrs = headers or {}
+    for k, v in hdrs.items():
+        if v is not None and str(v) != "":
+            parts.append(f"-H {sh_quote(f'{k}: {v}')}")
+    if cookie_str and not any(k.lower() == "cookie" for k in hdrs):
+        parts.append(f"--cookie {sh_quote(cookie_str)}")
+    if payload is not None and payload != "":
+        parts.append(f"--data-raw {sh_quote(payload)}")
+    return " \\\n  ".join(parts)
 
 
 class KlikApiClient:
@@ -129,6 +152,21 @@ class KlikApiClient:
         self.log_rows: List[List[Any]] = []
         self.hit_counter = 0
         self.current_step = "Inisialisasi"
+        self._last_hit_unfiltered: Optional[Dict[str, Any]] = None
+
+    def _upgrade_last_hit_to_unfiltered_error(self) -> None:
+        """Jika sebuah step gagal setelah menerima HTTP 200 (validasi bisnis/assert), pastikan baris API Log
+        terakhir untuk step tersebut di-upgrade ke full curl request & full response tanpa filter."""
+        if not self._last_hit_unfiltered or not self.log_rows:
+            return
+        idx = self._last_hit_unfiltered.get("rowIndex")
+        if idx is None or idx < 0 or idx >= len(self.log_rows):
+            return
+        row = self.log_rows[idx]
+        if str(row[8]).upper() == "OK":
+            row[8] = f"ERR_{row[7]}"
+        row[9] = truncate_str(self._last_hit_unfiltered["curl"], 45000)
+        row[10] = truncate_str(self._last_hit_unfiltered["response"], 45000)
 
     # =========================================================================
     # ENTRY POINT UTAMA
@@ -200,6 +238,8 @@ class KlikApiClient:
             "fcmId": general_cfg.get("FCM_ID") or "a731e1c748dd74d0bb5ef95d9bffb56205c4694e",
             "accessToken": "",
             "refreshToken": "",
+            "userId": None,
+            "fairDabPromoId": "",
             "loggedOut": False,
             "warnings": [],
         }
@@ -223,6 +263,7 @@ class KlikApiClient:
                 raise KlikApiError("1. Login Mobile", "Login berhasil namun accessToken kosong.")
             ctx["accessToken"] = token
             ctx["refreshToken"] = login_data.get("refreshToken") or ""
+            ctx["userId"] = self._extract_user_id_from_jwt(token) or self._to_int_or_none(login_data.get("customerId") or login_data.get("userId"))
 
             # 2. Get Primary Address
             self._fetch_primary_address(ctx, token)
@@ -356,6 +397,8 @@ class KlikApiClient:
             err_msg = str(exc)
             if failed_step and failed_step not in err_msg:
                 err_msg = f"[Step: {failed_step}] {err_msg}"
+            # Pastikan baris API terakhir yang memicu error tercatat dengan full curl & response tanpa filter
+            self._upgrade_last_hit_to_unfiltered_error()
             # Best-effort Logout jika sesi Login sudah terbuka sebelum error terjadi
             if ctx.get("accessToken") and not ctx.get("loggedOut"):
                 try:
@@ -543,7 +586,8 @@ class KlikApiClient:
             if not plu:
                 continue
             rec = cart_by_plu.setdefault(plu, {"qty": 0, "stock": None, "isAvailable": True, "name": p.get("productName") or ""})
-            rec["qty"] += int(float(p.get("qty") or 0))
+            item_qty = p.get("qty") if (p.get("qty") is not None and float(p.get("qty") or 0) > 0) else (p.get("promoQty") or 0)
+            rec["qty"] += int(float(item_qty or 0))
             if p.get("stock") is not None:
                 rec["stock"] = int(float(p.get("stock")))
             if p.get("isAvailable") is False:
@@ -601,7 +645,7 @@ class KlikApiClient:
     @staticmethod
     def _pkt_is_non_paket(pkt: str) -> bool:
         p = (pkt or "").strip().lower()
-        return p in ("", "-", "non-paket", "non paket")
+        return p in ("", "-", "non-paket", "non paket") or "upsell" in p
 
     @staticmethod
     def _pkt_is_bundling(pkt: str) -> bool:
@@ -609,16 +653,32 @@ class KlikApiClient:
 
     @staticmethod
     def _pkt_is_phg(pkt: str) -> bool:
-        return "phg" in (pkt or "").lower()
+        p = (pkt or "").lower()
+        return "phg" in p or "produk hadiah" in p
+
+    @staticmethod
+    def _pkt_is_product_tmh(pkt: str) -> bool:
+        p = (pkt or "").lower()
+        return ("tmh" in p or "tebus murah" in p) and ("fair" not in p and "ftm" not in p)
 
     @staticmethod
     def _pkt_is_fair_hadiah(pkt: str) -> bool:
-        return "fair hadiah" in (pkt or "").lower()
+        p = (pkt or "").lower()
+        return "fair hadiah" in p or "fth" in p
 
     @staticmethod
     def _pkt_is_fair_tmh(pkt: str) -> bool:
         p = (pkt or "").lower()
-        return "fair tebus murah" in p or "fair tmh" in p
+        return "fair tebus murah" in p or "fair tmh" in p or "ftm" in p
+
+    @classmethod
+    def _pkt_is_any_gift_or_tmh(cls, pkt: str) -> bool:
+        return (
+            cls._pkt_is_phg(pkt)
+            or cls._pkt_is_product_tmh(pkt)
+            or cls._pkt_is_fair_hadiah(pkt)
+            or cls._pkt_is_fair_tmh(pkt)
+        )
 
     def _add_base_items_to_cart(
         self, ctx: Dict[str, Any], token: str, transactions: List[Dict[str, Any]]
@@ -649,7 +709,13 @@ class KlikApiClient:
         return ((resp["json"] or {}).get("data")) or {}
 
     def _get_cart_detail(self, ctx: Dict[str, Any], token: str, label: str = "7. Get Cart Detail") -> Dict[str, Any]:
-        body = self._build_location_fields(ctx)
+        if ctx.get("fairDabPromoId"):
+            body: Dict[str, Any] = dict(self._build_promo_loc_body(ctx))
+            body["fairDabPromoId"] = ctx["fairDabPromoId"]
+            if ctx.get("userId") is not None:
+                body["userId"] = ctx["userId"]
+        else:
+            body = self._build_location_fields(ctx)
         url = f"{ctx['baseUrl']}{ctx['cartPrefix']}/api/mobile/cart/get-cart-detail"
         resp = self._post_mobile(ctx, label, url, body, token)
         self._assert_mobile_ok(label, resp)
@@ -663,148 +729,364 @@ class KlikApiClient:
         promo_rules: List[Dict[str, Any]],
         cart_detail: Dict[str, Any],
     ) -> None:
-        phg_items = [
-            it for it in transactions
-            if self._pkt_is_phg(str(it.get("packet") or "")) and float(it.get("qtyBeli") or 0) > 0
-        ]
-        tmh_items = [
-            it for it in transactions
-            if (self._pkt_is_fair_hadiah(str(it.get("packet") or "")) or self._pkt_is_fair_tmh(str(it.get("packet") or "")))
-            and float(it.get("qtyBeli") or 0) > 0
-        ]
-        dab_rules = [
-            r for r in (promo_rules or [])
-            if "dab" in str(r.get("type") or "").lower() or "alat bayar" in str(r.get("type") or "").lower()
-        ]
+        # 1. Kelompokkan seluruh item PHG / TMH / Fair Hadiah / Fair Tebus Murah berdasarkan kode promo
+        gift_tmh_groups: Dict[str, List[Dict[str, Any]]] = {}
+        group_packet_map: Dict[str, str] = {}
+        for it in transactions:
+            pkt = str(it.get("packet") or "")
+            if not self._pkt_is_any_gift_or_tmh(pkt):
+                continue
+            parts = pkt.split("-")
+            code = parts[-1].strip().upper() if len(parts) >= 2 else str(it.get("plu") or "").strip().upper()
+            if not code:
+                continue
+            gift_tmh_groups.setdefault(code, []).append(it)
+            group_packet_map.setdefault(code, pkt)
 
-        if phg_items:
-            self._apply_phg_or_tmh(ctx, token, phg_items, cart_detail, is_phg=True)
-        if tmh_items:
-            self._apply_phg_or_tmh(ctx, token, tmh_items, cart_detail, is_phg=False)
-        if ctx["isXpress"] and dab_rules:
-            self._apply_dab_promo(ctx, token, dab_rules[0])
+        # Proses grup promo hadiah/tebus murah yang memiliki minimal 1 item Qty Beli > 0
+        active_groups = {
+            code: items
+            for code, items in gift_tmh_groups.items()
+            if any(float(x.get("qtyBeli") or 0) > 0 for x in items)
+        }
+        if active_groups:
+            self._apply_all_gift_and_tmh_groups(
+                ctx, token, active_groups, group_packet_map, promo_rules or [], cart_detail
+            )
+
+        # 2. Proses Promo DAB (Redeem Kode Mapping jika ada -> Apply Promo DAB di Cart)
+        dab_rules = [
+            r
+            for r in (promo_rules or [])
+            if ("dab" in str(r.get("type") or "").lower() or "alat bayar" in str(r.get("type") or "").lower())
+            and str(r.get("code") or "").strip() not in ("", "-")
+        ]
+        for idx, dab_rule in enumerate(dab_rules):
+            # Jika ada beberapa baris DAB dengan kode mapping, redeem semuanya; apply DAB terakhir/pertama yang aktif
+            apply_in_cart = (idx == len(dab_rules) - 1)
+            self._apply_dab_promo(ctx, token, dab_rule, apply_in_cart=apply_in_cart)
 
     def _build_promo_loc_body(self, ctx: Dict[str, Any]) -> Dict[str, Any]:
-        return {
+        loc: Dict[str, Any] = {
             "storeCode": ctx["storeCode"],
             "mode": ctx["svcCfg"].get("MODE") or "DELIVERY",
-            "customerAddressId": ctx["address"]["customerAddressId"],
-            "districtId": ctx["address"]["districtId"],
-            "latitude": ctx["address"]["latitude"],
-            "longitude": ctx["address"]["longitude"],
+            "customerAddressId": self._to_int_or_raw(ctx["address"]["customerAddressId"]),
+            "districtId": self._to_int_or_raw(ctx["address"]["districtId"]),
+            "latitude": self._to_float_or_raw(ctx["address"]["latitude"]),
+            "longitude": self._to_float_or_raw(ctx["address"]["longitude"]),
         }
+        return loc
 
-    def _apply_phg_or_tmh(
+    def _apply_all_gift_and_tmh_groups(
         self,
         ctx: Dict[str, Any],
         token: str,
-        items: List[Dict[str, Any]],
+        active_groups: Dict[str, List[Dict[str, Any]]],
+        group_packet_map: Dict[str, str],
+        promo_rules: List[Dict[str, Any]],
         cart_detail: Dict[str, Any],
-        is_phg: bool,
     ) -> None:
         loc = self._build_promo_loc_body(ctx)
-        list_ep = "get-promo-hadiah" if is_phg else "get-promo-tebus-murah-hadiah"
-        step_prefix = "6A. PHG" if is_phg else "6B. Fair Hadiah/TMH"
-        resp = self._post_mobile(
-            ctx, f"{step_prefix} List", f"{ctx['baseUrl']}{ctx['cartPrefix']}/api/mobile/cart/{list_ep}", loc, token
-        )
-        j = resp["json"] or {}
-        if resp["code"] >= 400 or str(j.get("status")) != "00":
-            ctx["warnings"].append(f"{step_prefix} List gagal/kosong.")
-            return
-        if not ctx["isXpress"]:
-            ctx["warnings"].append(f"ATC otomatis {step_prefix} saat ini khusus Xpress.")
-            return
+        rule_type_by_code = {
+            str(r.get("code") or "").strip().upper(): str(r.get("type") or "").lower()
+            for r in promo_rules
+            if r.get("code")
+        }
 
-        candidates = self._flatten_promo_list(
-            j.get("data"), ["listHadiah", "hadiah", "tebusMurah", "listTebusMurah", "content"]
-        )
-        grouped: Dict[str, List[Dict[str, Any]]] = {}
-        for it in items:
-            parts = str(it.get("packet") or "").split("-")
-            code = parts[-1].strip().upper() if len(parts) >= 2 else str(it.get("plu") or "")
-            grouped.setdefault(code, []).append(it)
+        # Klasifikasikan apakah grup promo cenderung Product-level (PHG / Product TMH) atau Fair-level (Fair Hadiah / Fair TMH)
+        need_product_list = False
+        need_fair_list = False
+        group_prefer_fair: Dict[str, bool] = {}
 
-        for code, grp_items in grouped.items():
-            plus = [str(x.get("plu") or "") for x in grp_items]
-            matched = self._find_matching_promo(candidates, code, plus)
-            if not matched:
-                ctx["warnings"].append(f"Promo '{code}' tidak ditemukan di daftar eligible server.")
-                continue
-            targets = self._build_promo_targets(matched, grp_items, is_phg)
-            if not targets:
-                ctx["warnings"].append(f"Target PLU untuk promo '{code}' tidak cocok dengan daftar server.")
-                continue
-            products_in_cart = cart_detail.get("products") or []
-            fallback_cd_id = (
-                (products_in_cart[0].get("cartDetailId") or products_in_cart[0].get("id") or 0)
-                if products_in_cart
-                else 0
+        for code in active_groups:
+            pkt = group_packet_map.get(code, "")
+            rtype = rule_type_by_code.get(code, "")
+            is_fair = (
+                self._pkt_is_fair_hadiah(pkt)
+                or self._pkt_is_fair_tmh(pkt)
+                or "fair" in rtype
             )
+            group_prefer_fair[code] = is_fair
+            if is_fair:
+                need_fair_list = True
+            else:
+                need_product_list = True
+
+        product_candidates: Optional[List[Dict[str, Any]]] = None
+        fair_candidates: Optional[List[Dict[str, Any]]] = None
+
+        def fetch_product_candidates() -> List[Dict[str, Any]]:
+            nonlocal product_candidates
+            if product_candidates is not None:
+                return product_candidates
+            resp = self._post_mobile(
+                ctx,
+                "6A. Get Promo Hadiah / TMH List",
+                f"{ctx['baseUrl']}{ctx['cartPrefix']}/api/mobile/cart/get-promo-hadiah",
+                loc,
+                token,
+            )
+            self._assert_mobile_ok("6A. Get Promo Hadiah / TMH List", resp)
+            product_candidates = self._flatten_promo_list(
+                (resp["json"] or {}).get("data"), ["listHadiah", "listTebusMurah", "hadiah", "tebusMurah", "content"]
+            )
+            return product_candidates
+
+        def fetch_fair_candidates() -> List[Dict[str, Any]]:
+            nonlocal fair_candidates
+            if fair_candidates is not None:
+                return fair_candidates
+            resp = self._post_mobile(
+                ctx,
+                "6B. Get Promo Fair Hadiah / Tebus Murah List",
+                f"{ctx['baseUrl']}{ctx['cartPrefix']}/api/mobile/cart/get-promo-tebus-murah-hadiah",
+                loc,
+                token,
+            )
+            self._assert_mobile_ok("6B. Get Promo Fair Hadiah / Tebus Murah List", resp)
+            fair_candidates = self._flatten_promo_list(
+                (resp["json"] or {}).get("data"), ["hadiah", "tebusMurah", "listHadiah", "listTebusMurah", "content"]
+            )
+            return fair_candidates
+
+        if need_product_list:
+            fetch_product_candidates()
+        if need_fair_list:
+            fetch_fair_candidates()
+
+        products_in_cart = (cart_detail or {}).get("products") or []
+        fallback_cd_id = (
+            (products_in_cart[0].get("cartDetailId") or products_in_cart[0].get("id") or 0)
+            if products_in_cart
+            else 0
+        )
+
+        for code, grp_items in active_groups.items():
+            prefer_fair = group_prefer_fair[code]
+            plus_wanted = [str(x.get("plu") or "").strip() for x in grp_items if float(x.get("qtyBeli") or 0) > 0]
+
+            matched: Optional[Dict[str, Any]] = None
+            use_fair_endpoint = prefer_fair
+
+            if prefer_fair:
+                matched = self._find_matching_promo(fetch_fair_candidates(), code, plus_wanted)
+                if not matched:
+                    matched = self._find_matching_promo(fetch_product_candidates(), code, plus_wanted)
+                    if matched:
+                        use_fair_endpoint = False
+            else:
+                matched = self._find_matching_promo(fetch_product_candidates(), code, plus_wanted)
+                if not matched:
+                    matched = self._find_matching_promo(fetch_fair_candidates(), code, plus_wanted)
+                    if matched:
+                        use_fair_endpoint = True
+
+            step_tag = "6B. Fair Hadiah/TMH" if use_fair_endpoint else "6A. PHG/TMH"
+            if not matched:
+                raise KlikApiError(
+                    f"{step_tag} ({code})",
+                    f"Promo '{code}' tidak ditemukan / belum eligible di daftar promo server untuk isi keranjang saat ini.",
+                )
+
+            root_cd_id = matched.get("cartDetailId") if matched.get("cartDetailId") is not None else fallback_cd_id
+            desired_by_plu: Dict[str, int] = {}
+            for it in grp_items:
+                plu = str(it.get("plu") or "").strip()
+                if plu:
+                    desired_by_plu[plu] = desired_by_plu.get(plu, 0) + int(float(it.get("qtyBeli") or 0))
+
+            server_targets = (
+                matched.get("listItemTarget")
+                or matched.get("itemTarget")
+                or matched.get("products")
+                or []
+            )
+            server_plu_set = {str(t.get("plu") or t.get("productCode") or "").strip() for t in server_targets}
+            missing_plus = [p for p, q in desired_by_plu.items() if q > 0 and p not in server_plu_set]
+            if missing_plus:
+                raise KlikApiError(
+                    f"{step_tag} ({code})",
+                    f"PLU target {missing_plus} untuk promo '{code}' tidak ada pada kandidat hadiah/tebus murah server (tersedia: {sorted(server_plu_set)}).",
+                )
+
+            # Untuk Fair Hadiah / Fair TMH: jika server sudah pre-select hadiah default yang tidak dipilih di Input, hapus dulu
+            if use_fair_endpoint:
+                for st in server_targets:
+                    st_plu = str(st.get("plu") or st.get("productCode") or "").strip()
+                    want_qty = desired_by_plu.get(st_plu, 0)
+                    srv_qty = int(float(st.get("promoQty") or st.get("qty") or 0))
+                    cd_plu_id = st.get("cartDetailPluId") if st.get("cartDetailPluId") is not None else st.get("id")
+                    if want_qty == 0 and srv_qty > 0 and cd_plu_id is not None:
+                        del_body = dict(loc)
+                        del_body["cartDetailId"] = root_cd_id
+                        del_body["cartDetailPluId"] = cd_plu_id
+                        del_resp = self._post_mobile(
+                            ctx,
+                            f"6B. Ganti/Hapus Default Hadiah ({code} - PLU {st_plu})",
+                            f"{ctx['baseUrl']}{ctx['cartPrefix']}/api/mobile/cart/delete-cart/tebus-murah-hadiah",
+                            del_body,
+                            token,
+                        )
+                        self._assert_mobile_ok(f"6B. Ganti/Hapus Default Hadiah ({code})", del_resp)
+
+            targets = self._reconcile_promo_targets(server_targets, desired_by_plu, is_product_hadiah=(not use_fair_endpoint))
+            if not targets:
+                raise KlikApiError(
+                    f"{step_tag} ({code})",
+                    f"Tidak ada item target valid yang dapat di-ATC untuk promo '{code}'.",
+                )
+
             atc_body = dict(loc)
             atc_body.update(
                 {
                     "promoId": matched.get("promoId") or matched.get("id"),
                     "promoCode": matched.get("promoCode") or code,
-                    "cartDetailId": matched.get("cartDetailId") or fallback_cd_id,
+                    "cartDetailId": root_cd_id,
                     "listItemTarget": targets,
                 }
             )
-            atc_ep = "product-hadiah" if is_phg else "tebus-murah-hadiah"
+            atc_ep = "tebus-murah-hadiah" if use_fair_endpoint else "product-hadiah"
+            atc_label = f"{step_tag} ATC/Ganti Hadiah ({atc_body['promoCode']})"
             atc_resp = self._post_mobile(
                 ctx,
-                f"{step_prefix} ATC ({atc_body['promoCode']})",
+                atc_label,
                 f"{ctx['baseUrl']}{ctx['cartPrefix']}/api/mobile/cart/add-to-cart/{atc_ep}",
                 atc_body,
                 token,
             )
-            aj = atc_resp["json"] or {}
-            if atc_resp["code"] >= 400 or (aj.get("status") is not None and str(aj.get("status")) != "00"):
-                ctx["warnings"].append(f"ATC {step_prefix} '{code}' ditolak: {atc_resp['text'][:150]}")
+            self._assert_mobile_ok(atc_label, atc_resp)
 
-    def _apply_dab_promo(self, ctx: Dict[str, Any], token: str, dab_rule: Dict[str, Any]) -> None:
+    @staticmethod
+    def _is_coupon_already_claimed_msg(msg: str) -> bool:
+        m = (msg or "").lower()
+        keywords = (
+            "sudah pernah",
+            "sudah diklaim",
+            "sudah ditukar",
+            "telah ditukar",
+            "telah diklaim",
+            "sudah dimiliki",
+            "sudah ada",
+            "already redeem",
+            "already claimed",
+            "already exist",
+        )
+        return any(k in m for k in keywords)
+
+    def _apply_dab_promo(
+        self, ctx: Dict[str, Any], token: str, dab_rule: Dict[str, Any], apply_in_cart: bool = True
+    ) -> None:
+        raw_code = str(dab_rule.get("code") or "").strip()
+        raw_mapping = str(dab_rule.get("kodeMapping") or "").strip()
+        kode_mapping = "" if raw_mapping in ("-", "–", "—", "null", "None") else raw_mapping
+        redeemed_promo_id: Optional[str] = None
+
+        # 1. Jika ada Kode Mapping, tukarkan (redeem) lebih dulu di service /quota
+        if kode_mapping:
+            redeem_label = f"6C. Redeem Kode Mapping DAB ({kode_mapping})"
+            redeem_body: Dict[str, Any] = {
+                "couponCode": kode_mapping,
+                "districtId": self._to_int_or_raw(ctx["address"]["districtId"]),
+                "latitude": self._to_float_or_raw(ctx["address"]["latitude"]),
+                "longitude": self._to_float_or_raw(ctx["address"]["longitude"]),
+                "mode": ctx["svcCfg"].get("MODE") or "DELIVERY",
+                "serviceType": "XPRESS" if ctx["isXpress"] else "XTRA",
+                "storeCode": ctx["storeCode"],
+            }
+            redeem_resp = self._post_mobile(
+                ctx,
+                redeem_label,
+                f"{ctx['baseUrl']}/quota/api/mobile/coupon/redeem",
+                redeem_body,
+                token,
+            )
+            rj = redeem_resp.get("json") or {}
+            r_status = str(rj.get("status") or "")
+            r_msg = str(rj.get("message") or redeem_resp.get("text") or "")
+
+            if 200 <= redeem_resp["code"] < 400 and r_status == "00":
+                rdata = rj.get("data")
+                if isinstance(rdata, dict):
+                    redeemed_promo_id = (
+                        rdata.get("promoId")
+                        or rdata.get("fairDabPromoId")
+                        or rdata.get("fairPromoId")
+                    )
+            elif self._is_coupon_already_claimed_msg(r_msg):
+                if self.log_rows:
+                    self.log_rows[-1][8] = "OK_ALREADY_CLAIMED"
+                    self.log_rows[-1][9] = truncate_str(sanitize_for_log(json.dumps(redeem_body)), 1500)
+                self._last_hit_unfiltered = None
+                ctx["warnings"].append(
+                    f"Kode Mapping DAB '{kode_mapping}' sudah pernah diklaim di akun ini, lanjut Apply DAB."
+                )
+            else:
+                self._assert_mobile_ok(redeem_label, redeem_resp)
+
+        if not apply_in_cart:
+            return
+
+        # 2. Tentukan fairDabPromoId (dari hasil redeem -> cek list Non-Coupon -> konvensi FAIR + Kode Promo)
         loc = self._build_promo_loc_body(ctx)
-        list_body = {
-            "fairDabPromoId": None,
-            "fairExclusivePromoId": None,
+        fair_dab_id = str(redeemed_promo_id or "").strip()
+
+        if not fair_dab_id and not kode_mapping:
+            list_body = {
+                "fairDabPromoId": None,
+                "fairExclusivePromoId": None,
+                "districtId": loc["districtId"],
+                "latitude": loc["latitude"],
+                "longitude": loc["longitude"],
+                "mode": loc["mode"],
+                "storeCode": loc["storeCode"],
+            }
+            list_resp = self._post_mobile(
+                ctx,
+                "6C. List DAB (Non-Coupon)",
+                f"{ctx['baseUrl']}{ctx['cartPrefix']}/api/mobile/cart/get-promo-diskon-alat-bayar?claimType=NON_COUPON",
+                list_body,
+                token,
+            )
+            lj = list_resp.get("json") or {}
+            if 200 <= list_resp["code"] < 400 and str(lj.get("status")) == "00":
+                candidates = self._flatten_promo_list(lj.get("data"), ["content", "fairDab", "listDab"])
+                target_upper = raw_code.upper()
+                matched = next(
+                    (
+                        p
+                        for p in candidates
+                        if str(p.get("promoCode") or p.get("code") or "").upper() == target_upper
+                        or str(p.get("promoId") or p.get("id") or "").upper() in (target_upper, f"FAIR{target_upper}")
+                    ),
+                    None,
+                )
+                if matched:
+                    fair_dab_id = str(matched.get("promoId") or matched.get("id") or "").strip()
+
+        if not fair_dab_id:
+            upper_code = raw_code.upper()
+            fair_dab_id = upper_code if upper_code.startswith("FAIR") else f"FAIR{upper_code}"
+
+        # 3. Apply Promo DAB ke Cart
+        use_body: Dict[str, Any] = {
+            "customerAddressId": loc["customerAddressId"],
             "districtId": loc["districtId"],
+            "fairDabPromoId": fair_dab_id,
             "latitude": loc["latitude"],
             "longitude": loc["longitude"],
             "mode": loc["mode"],
             "storeCode": loc["storeCode"],
         }
-        resp = self._post_mobile(
-            ctx,
-            "6C. List DAB",
-            f"{ctx['baseUrl']}{ctx['cartPrefix']}/api/mobile/cart/get-promo-diskon-alat-bayar?claimType=NON_COUPON",
-            list_body,
-            token,
-        )
-        j = resp["json"] or {}
-        if resp["code"] >= 400 or str(j.get("status")) != "00":
-            ctx["warnings"].append("List DAB gagal/kosong.")
-            return
-        candidates = self._flatten_promo_list(j.get("data"), ["content", "fairDab", "listDab"])
-        target_code = str(dab_rule.get("code") or "").upper()
-        matched = next(
-            (p for p in candidates if str(p.get("promoCode") or p.get("code") or "").upper() == target_code),
-            candidates[0] if candidates else None,
-        )
-        if not matched:
-            ctx["warnings"].append(f"Promo DAB '{target_code}' tidak ditemukan di daftar server.")
-            return
-        use_body = dict(loc)
-        use_body["fairDabPromoId"] = matched.get("promoId") or matched.get("id")
+        use_label = f"6C. Apply Promo DAB ({fair_dab_id})"
         use_resp = self._post_mobile(
             ctx,
-            f"6C. Use DAB ({target_code})",
+            use_label,
             f"{ctx['baseUrl']}{ctx['cartPrefix']}/api/mobile/cart/use-promo-diskon-alat-bayar",
             use_body,
             token,
         )
-        uj = use_resp["json"] or {}
-        if use_resp["code"] >= 400 or (uj.get("status") is not None and str(uj.get("status")) != "00"):
-            ctx["warnings"].append(f"Use DAB '{target_code}' gagal: {use_resp['text'][:150]}")
+        self._assert_mobile_ok(use_label, use_resp)
+        ctx["fairDabPromoId"] = fair_dab_id
 
     def _fetch_store_slot_xpress(self, ctx: Dict[str, Any], token: str) -> None:
         phys = ctx["physicalStoreCode"] or ctx["store0"] or ctx["svcCfg"].get("KODE_TOKO") or "TREH"
@@ -1599,6 +1881,11 @@ class KlikApiClient:
         self.hit_counter += 1
         hit_no = self.hit_counter
         sess = self.pc_session if use_pc_session else self.mobile_session
+        try:
+            sess_cookies = "; ".join(f"{c.name}={c.value}" for c in sess.cookies) if sess and sess.cookies else ""
+        except Exception:
+            sess_cookies = ""
+        full_curl_unfiltered = build_unfiltered_curl(method, url, headers, sess_cookies, payload)
 
         if self.progress_callback:
             try:
@@ -1640,10 +1927,15 @@ class KlikApiClient:
                     url,
                     "NET_ERR",
                     "FETCH_EXCEPTION",
-                    truncate_str(sanitize_for_log(payload)),
-                    truncate_str(err_str),
+                    truncate_str(full_curl_unfiltered, 45000),
+                    truncate_str(err_str, 45000),
                 ]
             )
+            self._last_hit_unfiltered = {
+                "rowIndex": len(self.log_rows) - 1,
+                "curl": full_curl_unfiltered,
+                "response": err_str,
+            }
             print(f"  {Colors.RED}{Colors.BOLD}← ❌ NETWORK ERROR ({elapsed_ms} ms): {err_str}{Colors.RESET}")
             raise KlikApiError(step_name, f"Gagal terhubung ke {url}: {err_str}")
 
@@ -1667,10 +1959,15 @@ class KlikApiClient:
                 url,
                 code,
                 f"ERR_{code}" if is_err else "OK",
-                truncate_str(sanitize_for_log(payload)),
-                truncate_str(sanitize_for_log(text)),
+                truncate_str(full_curl_unfiltered, 45000) if is_err else truncate_str(sanitize_for_log(payload), 1500),
+                truncate_str(text, 45000) if is_err else truncate_str(sanitize_for_log(text), 1500),
             ]
         )
+        self._last_hit_unfiltered = {
+            "rowIndex": len(self.log_rows) - 1,
+            "curl": full_curl_unfiltered,
+            "response": text,
+        }
 
         is_html = bool(re.match(r"^\s*<!doctype html|^\s*<html", text, re.IGNORECASE))
         resp_preview = (
@@ -1820,48 +2117,113 @@ class KlikApiClient:
     def _find_matching_promo(
         candidates: List[Dict[str, Any]], promo_code: str, plus: List[str]
     ) -> Optional[Dict[str, Any]]:
-        target = (promo_code or "").upper()
+        target = (promo_code or "").strip().upper()
         if target:
             by_code = next(
-                (p for p in candidates if str(p.get("promoCode") or p.get("code") or "").upper() == target),
+                (
+                    p
+                    for p in candidates
+                    if str(p.get("promoCode") or p.get("code") or "").strip().upper() == target
+                    or str(p.get("promoId") or p.get("id") or "").strip().upper() in (target, f"FAIR{target}")
+                ),
                 None,
             )
             if by_code:
                 return by_code
-        for p in candidates:
-            targets = p.get("listItemTarget") or p.get("itemTarget") or p.get("products") or []
-            if any(str(t.get("plu") or t.get("productCode") or "") in plus for t in targets):
-                return p
+        if not target:
+            for p in candidates:
+                targets = p.get("listItemTarget") or p.get("itemTarget") or p.get("products") or []
+                if any(str(t.get("plu") or t.get("productCode") or "") in plus for t in targets):
+                    return p
         return None
 
     @staticmethod
-    def _build_promo_targets(
-        matched_promo: Dict[str, Any], items: List[Dict[str, Any]], is_phg: bool
+    def _reconcile_promo_targets(
+        server_targets: List[Dict[str, Any]],
+        desired_by_plu: Dict[str, int],
+        is_product_hadiah: bool,
     ) -> List[Dict[str, Any]]:
-        server_targets = (
-            matched_promo.get("listItemTarget")
-            or matched_promo.get("itemTarget")
-            or matched_promo.get("products")
-            or []
-        )
-        results = []
-        for item in items:
-            plu = str(item.get("plu") or "")
-            mt = next((t for t in server_targets if str(t.get("plu") or t.get("productCode") or "") == plu), None)
-            if mt:
-                entry: Dict[str, Any] = {
-                    "cartDetailPluId": mt.get("cartDetailPluId") or mt.get("id"),
-                    "plu": plu,
-                    "promoQty": int(float(item.get("qtyBeli") or 0)),
-                }
-                if is_phg:
-                    entry["qtyPerStepper"] = mt.get("qtyPerStepper") or 1
-                else:
-                    entry["finalPrice"] = (
-                        mt["finalPrice"] if mt.get("finalPrice") is not None else (mt.get("price") or 0)
+        """Menyusun listItemTarget untuk ATC / pergantian hadiah:
+        - PLU yang dipilih user dikirim dengan promoQty sesuai Qty Beli (> 0).
+        - Untuk product-hadiah (PHG / Product TMH), PLU default server yang tidak dipilih user
+          (srv_qty > 0 atau sudah punya cartDetailPluId) di-set promoQty = 0 agar tergantikan."""
+        results: List[Dict[str, Any]] = []
+        for st in server_targets:
+            st_plu = str(st.get("plu") or st.get("productCode") or "").strip()
+            if not st_plu:
+                continue
+            want_qty = int(desired_by_plu.get(st_plu, 0))
+            srv_qty = int(float(st.get("promoQty") or st.get("qty") or 0))
+            cd_plu_id = st.get("cartDetailPluId") if st.get("cartDetailPluId") is not None else st.get("id")
+
+            if is_product_hadiah:
+                include = want_qty > 0 or srv_qty > 0 or (cd_plu_id is not None and st_plu in desired_by_plu)
+                if include:
+                    results.append(
+                        {
+                            "cartDetailPluId": cd_plu_id,
+                            "plu": st_plu,
+                            "promoQty": want_qty,
+                            "qtyPerStepper": int(st.get("qtyPerStepper") or 1),
+                        }
                     )
-                results.append(entry)
+            else:
+                if want_qty > 0:
+                    raw_fp = st["finalPrice"] if st.get("finalPrice") is not None else (st.get("price") or 0)
+                    results.append(
+                        {
+                            "cartDetailPluId": cd_plu_id,
+                            "plu": st_plu,
+                            "promoQty": want_qty,
+                            "finalPrice": int(float(raw_fp)),
+                        }
+                    )
         return results
+
+    @staticmethod
+    def _extract_user_id_from_jwt(token: str) -> Optional[int]:
+        if not token or "." not in token:
+            return None
+        try:
+            parts = token.split(".")
+            if len(parts) < 2:
+                return None
+            b64 = parts[1].replace("-", "+").replace("_", "/")
+            b64 += "=" * ((4 - len(b64) % 4) % 4)
+            payload_json = json.loads(base64.b64decode(b64).decode("utf-8"))
+            raw_uid = payload_json.get("customerId") or payload_json.get("userId")
+            if raw_uid is not None and str(raw_uid).strip().isdigit():
+                return int(str(raw_uid).strip())
+        except Exception:
+            return None
+        return None
+
+    @staticmethod
+    def _to_int_or_none(val: Any) -> Optional[int]:
+        if val is None or str(val).strip() == "":
+            return None
+        try:
+            return int(float(str(val).strip()))
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _to_int_or_raw(val: Any) -> Any:
+        if val is None or str(val).strip() == "":
+            return val
+        try:
+            return int(float(str(val).strip()))
+        except ValueError:
+            return val
+
+    @staticmethod
+    def _to_float_or_raw(val: Any) -> Any:
+        if val is None or str(val).strip() == "":
+            return val
+        try:
+            return float(str(val).strip())
+        except ValueError:
+            return val
 
     @staticmethod
     def _to_num_or_none(val: Any) -> Optional[Any]:

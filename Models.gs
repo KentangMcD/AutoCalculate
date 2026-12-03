@@ -54,6 +54,8 @@ class PromoRule {
     this.kelipatan = (data.kelipatan || 'Y').toString().trim().toUpperCase();
     this.qtyMax = parseNumber(data.qtyMax);
     this.rpMax = parseNumber(data.rpMax);
+    const rawMap = data.kodeMapping !== null && data.kodeMapping !== undefined ? String(data.kodeMapping).trim() : '';
+    this.kodeMapping = (rawMap === '-' || rawMap === '–' || rawMap === '—' || rawMap.toLowerCase() === 'null') ? '' : rawMap;
     this.sourceRow = data.sourceRow || 0;
     this.resultRow = 0; // Baris utama pada tabel Tipe Promo di Result tab
     this.resultEndRow = 0; // Baris sub-PLU terakhir pada tabel Tipe Promo di Result tab

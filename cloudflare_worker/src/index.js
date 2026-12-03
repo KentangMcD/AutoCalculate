@@ -126,14 +126,30 @@ export class OrderQueueDO {
 
   _capLogsSize(resultObj) {
     if (!resultObj || !Array.isArray(resultObj.logs)) return resultObj;
-    // Jaga ukuran objek tetap aman di bawah batas 128 KB per key Durable Object
+    // Baris ERROR (row[8] !== 'OK') menyimpan full curl & full response tanpa dipotong pendek
+    // (batas sel Google Sheets = 50.000 char), sedangkan baris OK diringkas agar muat < 128 KB Durable Object.
     const cappedLogs = resultObj.logs.map((row) => {
       if (!Array.isArray(row)) return row;
+      const isErrRow = String(row[8] || "").toUpperCase() !== "OK";
+      const limit = isErrRow ? 45000 : 1200;
       return row.map((cell, idx) => {
         const s = cell === null || cell === undefined ? "" : String(cell);
-        return idx >= 9 && s.length > 1800 ? s.slice(0, 1800) + "...(truncated)" : s;
+        return idx >= 9 && s.length > limit ? s.slice(0, limit) + "...(truncated)" : s;
       });
     });
+
+    // Jaga total payload key Durable Object tetap aman < 115 KB dengan memangkas baris OK lebih dulu bila perlu
+    let serialized = JSON.stringify(cappedLogs);
+    if (serialized.length > 115000) {
+      for (let i = 0; i < cappedLogs.length && serialized.length > 115000; i++) {
+        const r = cappedLogs[i];
+        if (Array.isArray(r) && String(r[8] || "").toUpperCase() === "OK") {
+          if (r[9] && String(r[9]).length > 250) r[9] = String(r[9]).slice(0, 250) + "...(trimmed)";
+          if (r[10] && String(r[10]).length > 250) r[10] = String(r[10]).slice(0, 250) + "...(trimmed)";
+          serialized = JSON.stringify(cappedLogs);
+        }
+      }
+    }
     return Object.assign({}, resultObj, { logs: cappedLogs });
   }
 

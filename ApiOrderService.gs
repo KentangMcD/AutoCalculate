@@ -14,6 +14,34 @@ class ApiOrderService {
   constructor(spreadsheet) {
     this.ss = spreadsheet || SpreadsheetApp.getActiveSpreadsheet();
     this.logBuffer = [];
+    this._lastHitUnfiltered = null;
+  }
+
+  _buildUnfilteredCurl(method, url, headers, payload) {
+    const shQuote = val => "'" + String(val).replace(/'/g, "'\\''") + "'";
+    const parts = [`curl ${shQuote(url)}`, `-X ${String(method || 'GET').toUpperCase()}`];
+    const hdrs = headers || {};
+    Object.keys(hdrs).forEach(k => {
+      if (hdrs[k] !== null && hdrs[k] !== undefined && String(hdrs[k]) !== '') {
+        parts.push(`-H ${shQuote(`${k}: ${hdrs[k]}`)}`);
+      }
+    });
+    if (payload !== null && payload !== undefined && String(payload) !== '') {
+      parts.push(`--data-raw ${shQuote(payload)}`);
+    }
+    return parts.join(' \\\n  ');
+  }
+
+  _upgradeLastHitToUnfilteredError() {
+    if (!this._lastHitUnfiltered || this.logBuffer.length === 0) return;
+    const idx = this._lastHitUnfiltered.rowIndex;
+    if (idx === undefined || idx < 0 || idx >= this.logBuffer.length) return;
+    const row = this.logBuffer[idx];
+    if (String(row[8] || '').toUpperCase() === 'OK') {
+      row[8] = `ERR_${row[7]}`;
+    }
+    row[9] = this._truncate(this._lastHitUnfiltered.curl, 48000);
+    row[10] = this._truncate(this._lastHitUnfiltered.response, 48000);
   }
 
   /**
@@ -80,6 +108,8 @@ class ApiOrderService {
       fcmId: generalCfg.FCM_ID || "a731e1c748dd74d0bb5ef95d9bffb56205c4694e",
       accessToken: '',
       refreshToken: '',
+      userId: null,
+      fairDabPromoId: '',
       loggedOut: false,
       stepAlertMode: String(generalCfg.SHOW_STEP_ALERT || 'Y').trim().toUpperCase(),
       stepCounter: 0,
@@ -96,6 +126,7 @@ class ApiOrderService {
       }
       ctx.accessToken = token;
       ctx.refreshToken = loginData.refreshToken || '';
+      ctx.userId = this._extractUserIdFromJwt(token) || this._toNumberOrNull(loginData.customerId || loginData.userId);
 
       // 2. Get Address Info (auto-fetch primary address: districtId, lat, lon, customerAddressId)
       this.fetchPrimaryAddress(ctx, token);
@@ -225,6 +256,7 @@ class ApiOrderService {
         ? `[Step: ${failedStep}] `
         : '';
       const enrichedMsg = `${stepPrefix}${err.message}`;
+      this._upgradeLastHitToUnfilteredError();
       if (ctx.accessToken && !ctx.loggedOut) {
         try {
           this.logout(ctx, "Cleanup: Logout Mobile", false);
@@ -469,7 +501,8 @@ class ApiOrderService {
         cartByPlu.set(plu, { qty: 0, stock: null, isAvailable: true });
       }
       const rec = cartByPlu.get(plu);
-      rec.qty += Number(p.qty || 0);
+      const itemQty = (p.qty !== undefined && p.qty !== null && Number(p.qty) > 0) ? Number(p.qty) : Number(p.promoQty || 0);
+      rec.qty += itemQty;
       if (p.stock !== undefined && p.stock !== null) rec.stock = Number(p.stock);
       if (p.isAvailable === false) rec.isAvailable = false;
     }
@@ -547,7 +580,15 @@ class ApiOrderService {
   }
 
   getCartDetail(ctx, token, stepLabel = "7. Get Cart Detail") {
-    const body = this._buildLocationFields(ctx);
+    let body;
+    if (ctx.fairDabPromoId) {
+      body = Object.assign({}, this._buildPromoLocBody(ctx), { fairDabPromoId: ctx.fairDabPromoId });
+      if (ctx.userId !== null && ctx.userId !== undefined) {
+        body.userId = ctx.userId;
+      }
+    } else {
+      body = this._buildLocationFields(ctx);
+    }
     const url = `${ctx.baseUrl}${ctx.cartPrefix}/api/mobile/cart/get-cart-detail`;
     const resp = this._postMobile(ctx, stepLabel, url, body, token);
     this._assertApiSuccess(stepLabel, resp);
@@ -555,142 +596,269 @@ class ApiOrderService {
   }
 
   applyPromoItemsToCart(ctx, token, transactions, promoRules, cartDetail) {
-    const phgItems = transactions.filter(it => it.isPHG() && it.qtyBeli > 0);
-    const fairGiftOrTmhItems = transactions.filter(it => (it.isFairHadiah() || it.isFairTMH()) && it.qtyBeli > 0);
-    const dabRules = (promoRules || []).filter(r => r.type.toLowerCase().includes('dab') || r.type.toLowerCase().includes('alat bayar'));
+    // 1. Kelompokkan item PHG / TMH / Fair Hadiah / Fair Tebus Murah berdasarkan kode promo
+    const giftTmhGroups = new Map();
+    const groupPacketMap = new Map();
+    for (const it of (transactions || [])) {
+      if (it.isPHG() || it.isFairHadiah() || it.isFairTMH()) {
+        const code = this._extractPromoCodeFromPacket(it.packet) || String(it.plu || '').trim().toUpperCase();
+        if (!code) continue;
+        if (!giftTmhGroups.has(code)) {
+          giftTmhGroups.set(code, []);
+          groupPacketMap.set(code, it.packet || '');
+        }
+        giftTmhGroups.get(code).push(it);
+      }
+    }
 
-    if (phgItems.length > 0) {
-      this._applyPhgItems(ctx, token, phgItems, cartDetail);
+    const activeGroups = new Map();
+    for (const [code, items] of giftTmhGroups.entries()) {
+      if (items.some(x => Number(x.qtyBeli || 0) > 0)) {
+        activeGroups.set(code, items);
+      }
     }
-    if (fairGiftOrTmhItems.length > 0) {
-      this._applyFairTmhOrHadiahItems(ctx, token, fairGiftOrTmhItems, cartDetail);
+    if (activeGroups.size > 0) {
+      this._applyAllGiftAndTmhGroups(ctx, token, activeGroups, groupPacketMap, promoRules || [], cartDetail);
     }
-    if (ctx.isXpress && dabRules.length > 0) {
-      this._applyDabPromo(ctx, token, dabRules[0]);
+
+    // 2. Proses Promo DAB (Redeem Kode Mapping jika ada -> Apply DAB di Cart)
+    const dabRules = (promoRules || []).filter(r => {
+      const t = String(r.type || '').toLowerCase();
+      const c = String(r.code || '').trim();
+      return (t.includes('dab') || t.includes('alat bayar')) && c !== '' && c !== '-';
+    });
+    for (let i = 0; i < dabRules.length; i++) {
+      this._applyDabPromo(ctx, token, dabRules[i], i === dabRules.length - 1);
     }
   }
 
   _buildPromoLocBody(ctx) {
+    const toNum = v => {
+      const n = this._toNumberOrNull(v);
+      return n !== null ? n : v;
+    };
     return {
       storeCode: ctx.storeCode,
       mode: ctx.svcCfg.MODE || "DELIVERY",
-      customerAddressId: ctx.address.customerAddressId,
-      districtId: ctx.address.districtId,
-      latitude: ctx.address.latitude,
-      longitude: ctx.address.longitude
+      customerAddressId: toNum(ctx.address.customerAddressId),
+      districtId: toNum(ctx.address.districtId),
+      latitude: toNum(ctx.address.latitude),
+      longitude: toNum(ctx.address.longitude)
     };
   }
 
-  _applyPhgItems(ctx, token, phgItems, cartDetail) {
+  _applyAllGiftAndTmhGroups(ctx, token, activeGroups, groupPacketMap, promoRules, cartDetail) {
     const loc = this._buildPromoLocBody(ctx);
-    const listUrl = `${ctx.baseUrl}${ctx.cartPrefix}/api/mobile/cart/get-promo-hadiah`;
-    const listResp = this._postMobile(ctx, "6A. Get Promo Hadiah (PHG)", listUrl, loc, token);
-    if (listResp.code >= 400 || !listResp.json || String(listResp.json.status) !== '00') {
-      ctx.warnings.push(`Get Promo Hadiah gagal/kosong: ${listResp.text.slice(0, 200)}`);
-      return;
-    }
-    if (!ctx.isXpress) {
-      ctx.warnings.push("ATC Product Hadiah otomatis hanya tersedia untuk Xpress.");
-      return;
+    const ruleTypeByCode = new Map();
+    for (const r of promoRules) {
+      if (r.code) ruleTypeByCode.set(String(r.code).trim().toUpperCase(), String(r.type || '').toLowerCase());
     }
 
-    const candidates = this._flattenPromoList(listResp.json.data, ['listHadiah', 'hadiah', 'listTebusMurah', 'content']);
-    const grouped = this._groupItemsByPromoCode(phgItems);
+    let needProductList = false;
+    let needFairList = false;
+    const preferFairMap = new Map();
+    for (const code of activeGroups.keys()) {
+      const pkt = String(groupPacketMap.get(code) || '').toLowerCase();
+      const rtype = ruleTypeByCode.get(code) || '';
+      const isFair = pkt.includes('fair') || pkt.includes('fth') || pkt.includes('ftm') || rtype.includes('fair');
+      preferFairMap.set(code, isFair);
+      if (isFair) needFairList = true;
+      else needProductList = true;
+    }
 
-    for (const [code, items] of grouped.entries()) {
-      const matchedPromo = this._findMatchingPromo(candidates, code, items.map(it => it.plu));
+    let productCandidates = null;
+    let fairCandidates = null;
+
+    const getProductCandidates = () => {
+      if (productCandidates !== null) return productCandidates;
+      const resp = this._postMobile(ctx, "6A. Get Promo Hadiah / TMH List", `${ctx.baseUrl}${ctx.cartPrefix}/api/mobile/cart/get-promo-hadiah`, loc, token);
+      this._assertApiSuccess("6A. Get Promo Hadiah / TMH List", resp);
+      productCandidates = this._flattenPromoList(resp.json.data, ['listHadiah', 'listTebusMurah', 'hadiah', 'tebusMurah', 'content']);
+      return productCandidates;
+    };
+
+    const getFairCandidates = () => {
+      if (fairCandidates !== null) return fairCandidates;
+      const resp = this._postMobile(ctx, "6B. Get Promo Fair Hadiah / Tebus Murah List", `${ctx.baseUrl}${ctx.cartPrefix}/api/mobile/cart/get-promo-tebus-murah-hadiah`, loc, token);
+      this._assertApiSuccess("6B. Get Promo Fair Hadiah / Tebus Murah List", resp);
+      fairCandidates = this._flattenPromoList(resp.json.data, ['hadiah', 'tebusMurah', 'listHadiah', 'listTebusMurah', 'content']);
+      return fairCandidates;
+    };
+
+    if (needProductList) getProductCandidates();
+    if (needFairList) getFairCandidates();
+
+    const fallbackCdId = this._findAnyCartDetailId(cartDetail);
+
+    for (const [code, items] of activeGroups.entries()) {
+      let useFairEndpoint = preferFairMap.get(code);
+      const wantedPlus = items.filter(x => Number(x.qtyBeli || 0) > 0).map(x => String(x.plu || '').trim());
+      let matchedPromo = null;
+
+      if (useFairEndpoint) {
+        matchedPromo = this._findMatchingPromo(getFairCandidates(), code, wantedPlus);
+        if (!matchedPromo) {
+          matchedPromo = this._findMatchingPromo(getProductCandidates(), code, wantedPlus);
+          if (matchedPromo) useFairEndpoint = false;
+        }
+      } else {
+        matchedPromo = this._findMatchingPromo(getProductCandidates(), code, wantedPlus);
+        if (!matchedPromo) {
+          matchedPromo = this._findMatchingPromo(getFairCandidates(), code, wantedPlus);
+          if (matchedPromo) useFairEndpoint = true;
+        }
+      }
+
+      const stepTag = useFairEndpoint ? "6B. Fair Hadiah/TMH" : "6A. PHG/TMH";
       if (!matchedPromo) {
-        ctx.warnings.push(`Promo PHG '${code}' tidak ditemukan pada daftar eligible server.`);
-        continue;
+        throw new Error(`${stepTag} (${code}): Promo '${code}' tidak ditemukan / belum eligible di daftar promo server.`);
       }
-      const listItemTarget = this._buildPromoTargetItems(matchedPromo, items, true);
+
+      const rootCdId = (matchedPromo.cartDetailId !== undefined && matchedPromo.cartDetailId !== null)
+        ? matchedPromo.cartDetailId
+        : fallbackCdId;
+
+      const desiredByPlu = new Map();
+      for (const it of items) {
+        const p = String(it.plu || '').trim();
+        if (p) desiredByPlu.set(p, (desiredByPlu.get(p) || 0) + Number(it.qtyBeli || 0));
+      }
+
+      const serverTargets = matchedPromo.listItemTarget || matchedPromo.itemTarget || matchedPromo.products || [];
+      const serverPluSet = new Set(serverTargets.map(t => String(t.plu || t.productCode || '').trim()));
+      for (const [p, q] of desiredByPlu.entries()) {
+        if (q > 0 && !serverPluSet.has(p)) {
+          throw new Error(`${stepTag} (${code}): PLU target '${p}' tidak ada pada kandidat hadiah/tebus murah server.`);
+        }
+      }
+
+      if (useFairEndpoint) {
+        for (const st of serverTargets) {
+          const stPlu = String(st.plu || st.productCode || '').trim();
+          const wantQty = desiredByPlu.get(stPlu) || 0;
+          const srvQty = Number(st.promoQty || st.qty || 0);
+          const cdPluId = st.cartDetailPluId !== undefined && st.cartDetailPluId !== null ? st.cartDetailPluId : st.id;
+          if (wantQty === 0 && srvQty > 0 && cdPluId !== undefined && cdPluId !== null) {
+            const delBody = Object.assign({}, loc, { cartDetailId: rootCdId, cartDetailPluId: cdPluId });
+            const delResp = this._postMobile(ctx, `6B. Ganti/Hapus Default Hadiah (${code} - PLU ${stPlu})`, `${ctx.baseUrl}${ctx.cartPrefix}/api/mobile/cart/delete-cart/tebus-murah-hadiah`, delBody, token);
+            this._assertApiSuccess(`6B. Ganti/Hapus Default Hadiah (${code})`, delResp);
+          }
+        }
+      }
+
+      const listItemTarget = this._reconcilePromoTargetItems(serverTargets, desiredByPlu, !useFairEndpoint);
       if (listItemTarget.length === 0) {
-        ctx.warnings.push(`Target PLU untuk PHG '${code}' tidak cocok dengan list server.`);
-        continue;
+        throw new Error(`${stepTag} (${code}): Tidak ada item target valid yang dapat di-ATC.`);
       }
+
       const atcBody = Object.assign({}, loc, {
         promoId: matchedPromo.promoId || matchedPromo.id,
         promoCode: matchedPromo.promoCode || code,
-        cartDetailId: matchedPromo.cartDetailId || this._findAnyCartDetailId(cartDetail),
+        cartDetailId: rootCdId,
         listItemTarget
       });
-      const atcResp = this._postMobile(ctx, `6A. ATC PHG (${atcBody.promoCode})`, `${ctx.baseUrl}${ctx.cartPrefix}/api/mobile/cart/add-to-cart/product-hadiah`, atcBody, token);
-      if (atcResp.code >= 400 || (atcResp.json && atcResp.json.status && String(atcResp.json.status) !== '00')) {
-        ctx.warnings.push(`ATC PHG '${atcBody.promoCode}' gagal: ${atcResp.text.slice(0, 200)}`);
-      }
+      const atcEp = useFairEndpoint ? "tebus-murah-hadiah" : "product-hadiah";
+      const atcLabel = `${stepTag} ATC/Ganti Hadiah (${atcBody.promoCode})`;
+      const atcResp = this._postMobile(ctx, atcLabel, `${ctx.baseUrl}${ctx.cartPrefix}/api/mobile/cart/add-to-cart/${atcEp}`, atcBody, token);
+      this._assertApiSuccess(atcLabel, atcResp);
     }
   }
 
-  _applyFairTmhOrHadiahItems(ctx, token, tmhItems, cartDetail) {
-    const loc = this._buildPromoLocBody(ctx);
-    const listUrl = `${ctx.baseUrl}${ctx.cartPrefix}/api/mobile/cart/get-promo-tebus-murah-hadiah`;
-    const listResp = this._postMobile(ctx, "6B. Get Promo Fair Hadiah / TMH", listUrl, loc, token);
-    if (listResp.code >= 400 || !listResp.json || String(listResp.json.status) !== '00') {
-      ctx.warnings.push(`Get Promo Fair Hadiah/TMH gagal/kosong: ${listResp.text.slice(0, 200)}`);
-      return;
-    }
-    if (!ctx.isXpress) {
-      ctx.warnings.push("ATC Tebus Murah/Hadiah otomatis hanya tersedia untuk Xpress.");
-      return;
-    }
-
-    const candidates = this._flattenPromoList(listResp.json.data, ['hadiah', 'tebusMurah', 'listHadiah', 'listTebusMurah', 'content']);
-    const grouped = this._groupItemsByPromoCode(tmhItems);
-
-    for (const [code, items] of grouped.entries()) {
-      const matchedPromo = this._findMatchingPromo(candidates, code, items.map(it => it.plu));
-      if (!matchedPromo) {
-        ctx.warnings.push(`Promo Fair Hadiah/TMH '${code}' tidak ditemukan pada daftar eligible server.`);
-        continue;
-      }
-      const listItemTarget = this._buildPromoTargetItems(matchedPromo, items, false);
-      if (listItemTarget.length === 0) {
-        ctx.warnings.push(`Target PLU untuk Fair Hadiah/TMH '${code}' tidak cocok dengan list server.`);
-        continue;
-      }
-      const atcBody = Object.assign({}, loc, {
-        promoId: matchedPromo.promoId || matchedPromo.id,
-        promoCode: matchedPromo.promoCode || code,
-        cartDetailId: matchedPromo.cartDetailId || this._findAnyCartDetailId(cartDetail),
-        listItemTarget
-      });
-      const atcResp = this._postMobile(ctx, `6B. ATC Fair TMH/Hadiah (${atcBody.promoCode})`, `${ctx.baseUrl}${ctx.cartPrefix}/api/mobile/cart/add-to-cart/tebus-murah-hadiah`, atcBody, token);
-      if (atcResp.code >= 400 || (atcResp.json && atcResp.json.status && String(atcResp.json.status) !== '00')) {
-        ctx.warnings.push(`ATC Fair TMH/Hadiah '${atcBody.promoCode}' gagal: ${atcResp.text.slice(0, 200)}`);
-      }
-    }
+  _isCouponAlreadyClaimedMsg(msg) {
+    const m = String(msg || '').toLowerCase();
+    return [
+      'sudah pernah', 'sudah diklaim', 'sudah ditukar', 'telah ditukar',
+      'telah diklaim', 'sudah dimiliki', 'sudah ada', 'already redeem',
+      'already claimed', 'already exist'
+    ].some(k => m.includes(k));
   }
 
-  _applyDabPromo(ctx, token, dabRule) {
+  _applyDabPromo(ctx, token, dabRule, applyInCart = true) {
+    const rawCode = String(dabRule.code || '').trim();
+    const rawMapping = String(dabRule.kodeMapping || '').trim();
+    const kodeMapping = (rawMapping === '-' || rawMapping === '–' || rawMapping === '—' || rawMapping.toLowerCase() === 'null') ? '' : rawMapping;
+    let redeemedPromoId = '';
+
     const loc = this._buildPromoLocBody(ctx);
-    const listBody = {
-      fairDabPromoId: null,
-      fairExclusivePromoId: null,
+
+    if (kodeMapping) {
+      const redeemLabel = `6C. Redeem Kode Mapping DAB (${kodeMapping})`;
+      const redeemBody = {
+        couponCode: kodeMapping,
+        districtId: loc.districtId,
+        latitude: loc.latitude,
+        longitude: loc.longitude,
+        mode: loc.mode,
+        serviceType: ctx.isXpress ? "XPRESS" : "XTRA",
+        storeCode: ctx.storeCode
+      };
+      const redeemResp = this._postMobile(ctx, redeemLabel, `${ctx.baseUrl}/quota/api/mobile/coupon/redeem`, redeemBody, token);
+      const rj = redeemResp.json || {};
+      const rMsg = String(rj.message || redeemResp.text || '');
+
+      if (redeemResp.code >= 200 && redeemResp.code < 400 && String(rj.status) === '00') {
+        if (rj.data && typeof rj.data === 'object') {
+          redeemedPromoId = String(rj.data.promoId || rj.data.fairDabPromoId || rj.data.fairPromoId || '').trim();
+        }
+      } else if (this._isCouponAlreadyClaimedMsg(rMsg)) {
+        if (this.logBuffer.length > 0) {
+          const lastRow = this.logBuffer[this.logBuffer.length - 1];
+          lastRow[8] = 'OK_ALREADY_CLAIMED';
+          lastRow[9] = this._truncate(this._sanitizeForLog(JSON.stringify(redeemBody)), 1500);
+        }
+        this._lastHitUnfiltered = null;
+        ctx.warnings.push(`Kode Mapping DAB '${kodeMapping}' sudah pernah diklaim di akun ini, lanjut Apply DAB.`);
+      } else {
+        this._assertApiSuccess(redeemLabel, redeemResp);
+      }
+    }
+
+    if (!applyInCart) return;
+
+    let fairDabId = redeemedPromoId;
+    if (!fairDabId && !kodeMapping) {
+      const listBody = {
+        fairDabPromoId: null,
+        fairExclusivePromoId: null,
+        districtId: loc.districtId,
+        latitude: loc.latitude,
+        longitude: loc.longitude,
+        mode: loc.mode,
+        storeCode: loc.storeCode
+      };
+      const listResp = this._postMobile(ctx, "6C. List DAB (Non-Coupon)", `${ctx.baseUrl}${ctx.cartPrefix}/api/mobile/cart/get-promo-diskon-alat-bayar?claimType=NON_COUPON`, listBody, token);
+      if (listResp.code >= 200 && listResp.code < 400 && listResp.json && String(listResp.json.status) === '00') {
+        const candidates = this._flattenPromoList(listResp.json.data, ['content', 'fairDab', 'listDab']);
+        const targetUpper = rawCode.toUpperCase();
+        const matched = candidates.find(p => {
+          const pc = String(p.promoCode || p.code || '').toUpperCase();
+          const pid = String(p.promoId || p.id || '').toUpperCase();
+          return pc === targetUpper || pid === targetUpper || pid === `FAIR${targetUpper}`;
+        });
+        if (matched) {
+          fairDabId = String(matched.promoId || matched.id || '').trim();
+        }
+      }
+    }
+
+    if (!fairDabId) {
+      const upperCode = rawCode.toUpperCase();
+      fairDabId = upperCode.startsWith('FAIR') ? upperCode : `FAIR${upperCode}`;
+    }
+
+    const useBody = {
+      customerAddressId: loc.customerAddressId,
       districtId: loc.districtId,
+      fairDabPromoId: fairDabId,
       latitude: loc.latitude,
       longitude: loc.longitude,
       mode: loc.mode,
       storeCode: loc.storeCode
     };
-    const listResp = this._postMobile(ctx, "6C. List Diskon Alat Bayar (DAB)", `${ctx.baseUrl}${ctx.cartPrefix}/api/mobile/cart/get-promo-diskon-alat-bayar?claimType=NON_COUPON`, listBody, token);
-    if (listResp.code >= 400 || !listResp.json || String(listResp.json.status) !== '00') {
-      ctx.warnings.push(`List DAB gagal/kosong: ${listResp.text.slice(0, 200)}`);
-      return;
-    }
-
-    const candidates = this._flattenPromoList(listResp.json.data, ['content', 'fairDab', 'listDab']);
-    const targetCode = (dabRule.code || '').toUpperCase();
-    const matched = candidates.find(p => String(p.promoCode || p.code || '').toUpperCase() === targetCode) || candidates[0];
-    if (!matched) {
-      ctx.warnings.push(`Promo DAB '${dabRule.code}' tidak ditemukan pada daftar eligible server.`);
-      return;
-    }
-
-    const useBody = Object.assign({}, loc, { fairDabPromoId: matched.promoId || matched.id });
-    const useResp = this._postMobile(ctx, `6C. Use Promo DAB (${dabRule.code})`, `${ctx.baseUrl}${ctx.cartPrefix}/api/mobile/cart/use-promo-diskon-alat-bayar`, useBody, token);
-    if (useResp.code >= 400 || (useResp.json && useResp.json.status && String(useResp.json.status) !== '00')) {
-      ctx.warnings.push(`Use Promo DAB '${dabRule.code}' gagal: ${useResp.text.slice(0, 200)}`);
-    }
+    const useLabel = `6C. Apply Promo DAB (${fairDabId})`;
+    const useResp = this._postMobile(ctx, useLabel, `${ctx.baseUrl}${ctx.cartPrefix}/api/mobile/cart/use-promo-diskon-alat-bayar`, useBody, token);
+    this._assertApiSuccess(useLabel, useResp);
+    ctx.fairDabPromoId = fairDabId;
   }
 
   fetchStoreSlotXpress(ctx, token) {
@@ -1395,11 +1563,13 @@ class ApiOrderService {
       options.payload = payload;
     }
 
+    const fullCurlUnfiltered = this._buildUnfilteredCurl(method, url, headers, payload);
     let response;
     try {
       response = UrlFetchApp.fetch(url, options);
     } catch (fetchErr) {
       if (shouldLog) {
+        const errStr = String(fetchErr.message || fetchErr);
         this.logBuffer.push([
           this._formatDate(new Date(), "yyyy-MM-dd HH:mm:ss"),
           ctx.inputSheetName,
@@ -1410,10 +1580,11 @@ class ApiOrderService {
           url,
           "NET_ERR",
           "FETCH_EXCEPTION",
-          this._truncate(this._sanitizeForLog(payload)),
-          this._truncate(String(fetchErr.message || fetchErr))
+          this._truncate(fullCurlUnfiltered, 48000),
+          this._truncate(errStr, 48000)
         ]);
-        this._showStepAlert(ctx, hitNo, stepName, method, url, "NET_ERR", payload, String(fetchErr.message || fetchErr), null, true);
+        this._lastHitUnfiltered = { rowIndex: this.logBuffer.length - 1, curl: fullCurlUnfiltered, response: errStr };
+        this._showStepAlert(ctx, hitNo, stepName, method, url, "NET_ERR", payload, errStr, null, true);
       }
       throw new Error(`${stepName} gagal terhubung ke server (${url}): ${fetchErr.message || fetchErr}`);
     }
@@ -1445,9 +1616,10 @@ class ApiOrderService {
         url,
         code,
         resultLabel,
-        this._truncate(this._sanitizeForLog(payload)),
-        this._truncate(this._sanitizeForLog(text))
+        evalInfo.isError ? this._truncate(fullCurlUnfiltered, 48000) : this._truncate(this._sanitizeForLog(payload), 1500),
+        evalInfo.isError ? this._truncate(text, 48000) : this._truncate(this._sanitizeForLog(text), 1500)
       ]);
+      this._lastHitUnfiltered = { rowIndex: this.logBuffer.length - 1, curl: fullCurlUnfiltered, response: text };
       this._showStepAlert(ctx, hitNo, stepName, method, url, code, payload, text, json, evalInfo.isError, evalInfo.summary, headers);
     }
 
@@ -1728,37 +1900,79 @@ class ApiOrderService {
   }
 
   _findMatchingPromo(candidates, promoCode, plus) {
-    const targetCode = String(promoCode || '').toUpperCase();
+    const targetCode = String(promoCode || '').trim().toUpperCase();
     if (targetCode) {
-      const byCode = candidates.find(p => String(p.promoCode || p.code || '').toUpperCase() === targetCode);
+      const byCode = candidates.find(p => {
+        const pc = String(p.promoCode || p.code || '').trim().toUpperCase();
+        const pid = String(p.promoId || p.id || '').trim().toUpperCase();
+        return pc === targetCode || pid === targetCode || pid === `FAIR${targetCode}`;
+      });
       if (byCode) return byCode;
     }
-    return candidates.find(p => {
-      const targets = p.listItemTarget || p.itemTarget || p.products || [];
-      return targets.some(t => plus.includes(String(t.plu || t.productCode || '')));
-    }) || null;
+    if (!targetCode) {
+      return candidates.find(p => {
+        const targets = p.listItemTarget || p.itemTarget || p.products || [];
+        return targets.some(t => plus.includes(String(t.plu || t.productCode || '')));
+      }) || null;
+    }
+    return null;
   }
 
-  _buildPromoTargetItems(matchedPromo, items, isPhg) {
-    const serverTargets = matchedPromo.listItemTarget || matchedPromo.itemTarget || matchedPromo.products || [];
+  _reconcilePromoTargetItems(serverTargets, desiredByPlu, isProductHadiah) {
     const results = [];
-    for (const item of items) {
-      const matchedTarget = serverTargets.find(t => String(t.plu || t.productCode || '') === item.plu);
-      if (matchedTarget) {
-        const entry = {
-          cartDetailPluId: matchedTarget.cartDetailPluId || matchedTarget.id || null,
-          plu: item.plu,
-          promoQty: Number(item.qtyBeli)
-        };
-        if (isPhg) {
-          entry.qtyPerStepper = matchedTarget.qtyPerStepper || 1;
-        } else {
-          entry.finalPrice = matchedTarget.finalPrice !== undefined ? matchedTarget.finalPrice : (matchedTarget.price || 0);
+    for (const st of (serverTargets || [])) {
+      const stPlu = String(st.plu || st.productCode || '').trim();
+      if (!stPlu) continue;
+      const wantQty = Number(desiredByPlu.get(stPlu) || 0);
+      const srvQty = Number(st.promoQty || st.qty || 0);
+      const cdPluId = st.cartDetailPluId !== undefined && st.cartDetailPluId !== null ? st.cartDetailPluId : (st.id || null);
+
+      if (isProductHadiah) {
+        const include = wantQty > 0 || srvQty > 0 || (cdPluId !== null && desiredByPlu.has(stPlu));
+        if (include) {
+          results.push({
+            cartDetailPluId: cdPluId,
+            plu: stPlu,
+            promoQty: wantQty,
+            qtyPerStepper: Number(st.qtyPerStepper || 1)
+          });
         }
-        results.push(entry);
+      } else if (wantQty > 0) {
+        const fp = st.finalPrice !== undefined && st.finalPrice !== null ? Number(st.finalPrice) : Number(st.price || 0);
+        results.push({
+          cartDetailPluId: cdPluId,
+          plu: stPlu,
+          promoQty: wantQty,
+          finalPrice: fp
+        });
       }
     }
     return results;
+  }
+
+  _extractUserIdFromJwt(token) {
+    if (!token || String(token).indexOf('.') === -1) return null;
+    try {
+      const parts = String(token).split('.');
+      if (parts.length < 2) return null;
+      let b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+      while (b64.length % 4 !== 0) b64 += '=';
+      let decoded = '';
+      if (typeof Utilities !== 'undefined' && Utilities.base64Decode && Utilities.newBlob) {
+        decoded = Utilities.newBlob(Utilities.base64Decode(b64)).getDataAsString();
+      } else if (typeof Buffer !== 'undefined') {
+        decoded = Buffer.from(b64, 'base64').toString('utf8');
+      }
+      if (!decoded) return null;
+      const obj = JSON.parse(decoded);
+      const raw = obj.customerId !== undefined && obj.customerId !== null ? obj.customerId : obj.userId;
+      if (raw !== undefined && raw !== null && /^\d+$/.test(String(raw).trim())) {
+        return parseInt(String(raw).trim(), 10);
+      }
+    } catch (e) {
+      return null;
+    }
+    return null;
   }
 
   _toNumberOrNull(val) {

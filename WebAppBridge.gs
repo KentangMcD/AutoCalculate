@@ -263,7 +263,11 @@ function _appendBridgeLogs(ss, rows) {
   const normalizedRows = rows.map(r => {
     const arr = Array.isArray(r) ? r.slice(0, headers.length) : [];
     while (arr.length < headers.length) arr.push('');
-    return arr;
+    // Pastikan tidak melebihi batas keras 50.000 karakter per sel Google Sheets
+    return arr.map(cell => {
+      const s = (cell === null || cell === undefined) ? '' : String(cell);
+      return s.length > 49000 ? s.slice(0, 49000) + '...(batas 50k karakter sel Google Sheets)' : s;
+    });
   });
 
   const startRow = Math.max(logSheet.getLastRow() + 1, 2);

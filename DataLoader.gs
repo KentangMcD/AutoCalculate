@@ -131,6 +131,7 @@ class DataLoader {
         else if (h.includes('kelipatan')) promoColMap.kelipatan = c;
         else if (h.includes('qty  max') || h.includes('qty max')) promoColMap.qtyMax = c;
         else if (h.includes('rp  max') || h.includes('rp max')) promoColMap.rpMax = c;
+        else if (h.includes('kode mapping') || h.includes('mapping') || h.includes('kode kupon')) promoColMap.kodeMapping = c;
       }
       if (promoColMap.tipe === undefined && promoColMap.kode > 0) {
         promoColMap.tipe = promoColMap.kode - 1;
@@ -150,6 +151,7 @@ class DataLoader {
         const tipeVal = promoColMap.tipe !== undefined ? String(row[promoColMap.tipe] || '').trim() : '';
         const pluSyaratVal = promoColMap.pluSyarat !== undefined ? String(row[promoColMap.pluSyarat] || '').trim() : '';
         const targetItemVal = promoColMap.targetItem !== undefined ? String(row[promoColMap.targetItem] || '').trim() : '';
+        const kodeMappingVal = promoColMap.kodeMapping !== undefined ? String(row[promoColMap.kodeMapping] || '').trim() : '';
 
         if (tipeVal) currentTipe = tipeVal;
 
@@ -168,6 +170,7 @@ class DataLoader {
             kelipatan: promoColMap.kelipatan !== undefined ? row[promoColMap.kelipatan] : 'Y',
             qtyMax: promoColMap.qtyMax !== undefined ? row[promoColMap.qtyMax] : null,
             rpMax: promoColMap.rpMax !== undefined ? row[promoColMap.rpMax] : null,
+            kodeMapping: kodeMappingVal,
             sourceRow: r + 1
           });
           this.promoRules.push(promoRule);
