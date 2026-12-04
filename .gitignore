@@ -5,6 +5,8 @@ ApiSecrets.gs
 local_secrets.py
 bridge_config.json
 .worker.env
+repomix-output.*
+HANDOFF_CONTEXT.md
 .venv/
 venv/
 __pycache__/
