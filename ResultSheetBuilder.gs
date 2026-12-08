@@ -191,6 +191,29 @@ class ResultSheetBuilder {
   }
 
   /**
+   * Membangun argumen di dalam SUM(...) berdasarkan daftar baris eligible.
+   * - Jika baris berurutan (misal [71, 72, 73]), hasilkan range 'E71:E73' (atau '$E$71:$E$73').
+   * - Jika baris tidak berdekatan (misal [71, 73]), hasilkan daftar sel spesifik 'E71,E73' (atau '$E$71,$E$73')
+   *   sehingga baris non-syarat di antaranya tidak ikut terjumlah.
+   */
+  _buildSumArg(colLetter, rows, isAbsolute = false) {
+    if (!rows || rows.length === 0) return '0';
+    const fmt = (row) => isAbsolute ? `$${colLetter}$${row}` : `${colLetter}${row}`;
+    if (rows.length === 1) return fmt(rows[0]);
+    let isContiguous = true;
+    for (let k = 1; k < rows.length; k++) {
+      if (rows[k] !== rows[k - 1] + 1) {
+        isContiguous = false;
+        break;
+      }
+    }
+    if (isContiguous) {
+      return `${fmt(rows[0])}:${fmt(rows[rows.length - 1])}`;
+    }
+    return rows.map(fmt).join(',');
+  }
+
+  /**
    * Menuliskan matriks 2D yang berisi campuran nilai statis dan formula tanpa saling menimpa.
    */
   writeMixedRows(sheet, startRow, rowsMatrix) {
@@ -680,8 +703,8 @@ class ResultSheetBuilder {
           if (r === firstEligRow) {
             rowFormulas.push(this.services.upsell.buildCampurSalesTotalFormula(
               up,
-              `${sQty}${firstEligRow}:${sQty}${lastEligRow}`,
-              `${lastNetCol}${firstEligRow}:${lastNetCol}${lastEligRow}`,
+              this._buildSumArg(sQty, eligRows, false),
+              this._buildSumArg(lastNetCol, eligRows, false),
               `C${up.resultRow}`,
               benefitRef,
               `L${up.resultRow}`
@@ -691,16 +714,21 @@ class ResultSheetBuilder {
           }
 
           if (isEligible) {
-            const isLast = (r === lastEligRow);
-            const prevRange = `${upPluCol}${firstEligRow}:${upPluCol}${r - 1}`;
-            rowFormulas.push(this.services.upsell.buildCampurProrateFormula(
-              isLast,
-              `${lastNetCol}${r}`,
-              `$${lastNetCol}$${firstEligRow}:$${lastNetCol}$${lastEligRow}`,
-              `$${upTotalCol}$${firstEligRow}`,
-              prevRange,
-              `${upTotalCol}${firstEligRow}`
-            ));
+            if (eligRows.length === 1) {
+              rowFormulas.push(`=${upTotalCol}${firstEligRow}`);
+            } else {
+              const isLast = (r === lastEligRow);
+              const prevEligRows = eligRows.filter(row => row < r);
+              const prevRange = this._buildSumArg(upPluCol, prevEligRows, false);
+              rowFormulas.push(this.services.upsell.buildCampurProrateFormula(
+                isLast,
+                `${lastNetCol}${r}`,
+                this._buildSumArg(lastNetCol, eligRows, true),
+                `$${upTotalCol}$${firstEligRow}`,
+                prevRange,
+                `${upTotalCol}${firstEligRow}`
+              ));
+            }
           } else {
             rowFormulas.push(0);
           }
@@ -903,7 +931,7 @@ class ResultSheetBuilder {
             }
             if (eligRows.length > 0 && r === eligRows[0]) {
               rowFormulas.push(this.services.pointStamp.buildBaseCampurSalesFormula(
-                `${sQty}${eligRows[0]}:${sQty}${eligRows[eligRows.length - 1]}`,
+                this._buildSumArg(sQty, eligRows, false),
                 `C${pt.resultRow}`,
                 `F${pt.resultRow}`,
                 `L${pt.resultRow}`
@@ -970,7 +998,7 @@ class ResultSheetBuilder {
             }
             if (eligRows.length > 0 && r === eligRows[0]) {
               rowFormulas.push(this.services.pointStamp.buildBaseCampurSalesFormula(
-                `${sQty}${eligRows[0]}:${sQty}${eligRows[eligRows.length - 1]}`,
+                this._buildSumArg(sQty, eligRows, false),
                 `C${st.resultRow}`,
                 `F${st.resultRow}`,
                 `L${st.resultRow}`
@@ -1225,12 +1253,11 @@ class ResultSheetBuilder {
           const firstEligF = eligRowsF[0];
           const lastEligF = eligRowsF[eligRowsF.length - 1];
           const firstEligS = eligRowsS[0];
-          const lastEligS = eligRowsS[eligRowsS.length - 1];
 
           if (fr === firstEligF) {
             rowFormulas.push(this.services.upsell.buildCampurFulfillmentTotalFormula(
-              `F${firstEligF}:F${lastEligF}`,
-              `E${firstEligS}:E${lastEligS}`,
+              this._buildSumArg('F', eligRowsF, false),
+              this._buildSumArg('E', eligRowsS, false),
               `${sUpCols.total.letter}${firstEligS}`,
               `C${up.resultRow}`,
               `L${up.resultRow}`
@@ -1240,16 +1267,21 @@ class ResultSheetBuilder {
           }
 
           if (isEligible) {
-            const isLast = (fr === lastEligF);
-            const prevRange = `${fUpPluCol}${firstEligF}:${fUpPluCol}${fr - 1}`;
-            rowFormulas.push(this.services.upsell.buildCampurProrateFormula(
-              isLast,
-              `${lastNetCol}${fr}`,
-              `$${lastNetCol}$${firstEligF}:$${lastNetCol}$${lastEligF}`,
-              `$${fUpTotalCol}$${firstEligF}`,
-              prevRange,
-              `${fUpTotalCol}${firstEligF}`
-            ));
+            if (eligRowsF.length === 1) {
+              rowFormulas.push(`=${fUpTotalCol}${firstEligF}`);
+            } else {
+              const isLast = (fr === lastEligF);
+              const prevEligRowsF = eligRowsF.filter(row => row < fr);
+              const prevRange = this._buildSumArg(fUpPluCol, prevEligRowsF, false);
+              rowFormulas.push(this.services.upsell.buildCampurProrateFormula(
+                isLast,
+                `${lastNetCol}${fr}`,
+                this._buildSumArg(lastNetCol, eligRowsF, true),
+                `$${fUpTotalCol}$${firstEligF}`,
+                prevRange,
+                `${fUpTotalCol}${firstEligF}`
+              ));
+            }
           } else {
             rowFormulas.push(0);
           }
@@ -1434,8 +1466,8 @@ class ResultSheetBuilder {
             }
             if (eligRowsF.length > 0 && fr === eligRowsF[0]) {
               rowFormulas.push(this.services.pointStamp.buildBaseCampurFulfillmentFormula(
-                `F${eligRowsF[0]}:F${eligRowsF[eligRowsF.length - 1]}`,
-                `E${eligRowsS[0]}:E${eligRowsS[eligRowsS.length - 1]}`,
+                this._buildSumArg('F', eligRowsF, false),
+                this._buildSumArg('E', eligRowsS, false),
                 `C${pt.resultRow}`,
                 `L${pt.resultRow}`,
                 `${sPtCol}${eligRowsS[0]}`
@@ -1499,7 +1531,7 @@ class ResultSheetBuilder {
             }
             if (eligRowsF.length > 0 && fr === eligRowsF[0]) {
               rowFormulas.push(this.services.pointStamp.buildBaseStampFulfillmentFormula(
-                `F${eligRowsF[0]}:F${eligRowsF[eligRowsF.length - 1]}`,
+                this._buildSumArg('F', eligRowsF, false),
                 `C${st.resultRow}`,
                 `F${st.resultRow}`,
                 `L${st.resultRow}`
@@ -1659,16 +1691,21 @@ class ResultSheetBuilder {
           const lastEligR = eligRowsR[eligRowsR.length - 1];
 
           if (isEligible) {
-            const isLast = (rr === lastEligR);
-            const prevRange = `${rUpPluCol}${firstEligR}:${rUpPluCol}${rr - 1}`;
-            rowFormulas.push(this.services.upsell.buildRefundCampurProrateFormula(
-              isLast,
-              `${lastNetCol}${rr}`,
-              `$${lastNetCol}$${firstEligR}:$${lastNetCol}$${lastEligR}`,
-              `$${rUpTotalCol}$${firstEligR}`,
-              prevRange,
-              `${rUpTotalCol}${firstEligR}`
-            ));
+            if (eligRowsR.length === 1) {
+              rowFormulas.push(`=${rUpTotalCol}${firstEligR}`);
+            } else {
+              const isLast = (rr === lastEligR);
+              const prevEligRowsR = eligRowsR.filter(row => row < rr);
+              const prevRange = this._buildSumArg(rUpPluCol, prevEligRowsR, false);
+              rowFormulas.push(this.services.upsell.buildRefundCampurProrateFormula(
+                isLast,
+                `${lastNetCol}${rr}`,
+                this._buildSumArg(lastNetCol, eligRowsR, true),
+                `$${rUpTotalCol}$${firstEligR}`,
+                prevRange,
+                `${rUpTotalCol}${firstEligR}`
+              ));
+            }
           } else {
             rowFormulas.push(0);
           }
